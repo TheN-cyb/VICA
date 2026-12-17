@@ -1,0 +1,56 @@
+name: Build VICA IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+
+    steps:
+      - name: Depoyu indir
+        uses: actions/checkout@v4
+
+      - name: Xcode sürümünü göster
+        run: xcodebuild -version
+
+      - name: XcodeGen kur
+        run: brew install xcodegen
+
+      - name: Xcode projesini oluştur
+        run: xcodegen generate
+
+      - name: Swift paketlerini (YouTubeKit) çöz
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project VICA.xcodeproj \
+            -scheme VICA
+
+      - name: İmzasız Release derlemesi al
+        run: |
+          xcodebuild build \
+            -project VICA.xcodeproj \
+            -scheme VICA \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: VICA.ipa paketle
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/VICA.app Payload/
+          zip -qr VICA.ipa Payload
+          ls -lh VICA.ipa
+
+      - name: VICA.ipa dosyasını yükle
+        uses: actions/upload-artifact@v4
+        with:
+          name: VICA-unsigned-ipa
+          path: VICA.ipa
+          retention-days: 30
