@@ -4,6 +4,7 @@ struct YouTubeView: View {
     @ObservedObject private var browser = YouTubeBrowserModel.shared
     @EnvironmentObject var downloads: DownloadManager
     @EnvironmentObject var library: LibraryStore
+    @EnvironmentObject var player: AudioPlayer
     @EnvironmentObject var ui: UIState
 
     @State private var searchText = ""
@@ -114,20 +115,30 @@ struct YouTubeView: View {
                         .tint(.accentColor)
                 }
 
-                // WebView + floating download banner
-                ZStack(alignment: .bottom) {
-                    WebViewContainer(webView: browser.webView)
-                        .onAppear { browser.loadInitialIfNeeded() }
+                // WebView fills available space cleanly above download bar & mini player
+                WebViewContainer(webView: browser.webView)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .onAppear { browser.loadInitialIfNeeded() }
 
-                    if let videoID = browser.currentVideoID {
-                        downloadBanner(videoID: videoID)
-                            .padding(.horizontal, 12)
-                            .padding(.bottom, 12)
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
+                // Docked download bar (never overlaps MiniPlayer or YouTube bottom tabs)
+                if let videoID = browser.currentVideoID {
+                    downloadBanner(videoID: videoID)
+                        .padding(.horizontal, 10)
+                        .padding(.top, 6)
+                        .padding(.bottom, player.currentSong != nil ? 4 : 8)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
-                .animation(.spring(response: 0.35), value: browser.currentVideoID)
+
+                // MiniPlayer stacked directly below the download bar
+                if player.currentSong != nil {
+                    MiniPlayerView()
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 4)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
             }
+            .animation(.spring(response: 0.32), value: browser.currentVideoID)
+            .animation(.spring(response: 0.32), value: player.currentSong?.id)
             .navigationBarHidden(true)
             .sheet(isPresented: $showLinkSheet) {
                 NameInputSheet(title: "Linkten İndir", placeholder: "YouTube veya MP3/M4A linki yapıştır", text: $pastedLink) { link in
