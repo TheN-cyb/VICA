@@ -1,0 +1,8 @@
+.DS_Store
+build/
+Payload/
+VICA.xcodeproj/
+VICA.ipa
+VICA/Info.plist
+*.xcuserstate
+DerivedData/
