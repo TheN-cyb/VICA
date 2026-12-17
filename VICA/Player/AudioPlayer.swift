@@ -417,8 +417,8 @@ final class AudioPlayer: ObservableObject {
             // Gentle ambient hall makes 8D sound genuinely spatial instead of raw left-right ping-pong
             reverb.wetDryMix = reverbEnabled ? max(reverbWetDry, 22) : 22
         } else {
-            reverb.bypass = !reverbEnabled
-            reverb.wetDryMix = reverbWetDry
+            reverb.bypass = false
+            reverb.wetDryMix = reverbEnabled ? reverbWetDry : 0
             pannerMixer.pan = stereoBalance
             pannerMixer.outputVolume = 1.0
         }
