@@ -19,7 +19,6 @@ struct ContentView: View {
                 .tag(UIState.Tab.search)
 
             YouTubeView()
-                .withMiniPlayer()
                 .tabItem { Label("YouTube", systemImage: "play.rectangle.fill") }
                 .tag(UIState.Tab.youtube)
 
