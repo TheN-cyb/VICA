@@ -1061,6 +1061,40 @@ final class AudioPlayer: ObservableObject {
         engine.mainMixerNode.outputVolume = 1.0
     }
 
+    // MARK: - Live Slider Updates (Zero UI/Disk lag while dragging)
+
+    func setLivePreamp(_ value: Float) {
+        eq.globalGain = value
+    }
+
+    func setLiveEQBand(_ band: Int, gain: Float) {
+        guard eq.bands.indices.contains(band) else { return }
+        eq.bands[band].gain = gain
+    }
+
+    func setLiveReverbWetDry(_ value: Float) {
+        reverb.bypass = false
+        if eightDEnabled {
+            reverb.wetDryMix = reverbEnabled ? max(value, 22) : 22
+        } else {
+            reverb.wetDryMix = reverbEnabled ? value : 0
+        }
+    }
+
+    func setLiveRate(_ value: Float) {
+        timePitch.rate = value
+    }
+
+    func setLivePitch(_ value: Float) {
+        timePitch.pitch = value
+    }
+
+    func setLiveStereoBalance(_ value: Float) {
+        if !eightDEnabled {
+            pannerMixer.pan = value
+        }
+    }
+
     // MARK: - Equalizer & Effects Presets
 
     func applyPreset(_ preset: EQPreset) {

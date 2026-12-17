@@ -350,6 +350,216 @@ struct QueueSheetView: View {
     }
 }
 
+// MARK: - Smooth Local-State Sliders (60 FPS on iOS 15 without global redraws)
+
+private struct SmoothEQBandRow: View {
+    let label: String
+    let value: Float
+    let disabled: Bool
+    let onLiveChange: (Float) -> Void
+    let onCommit: (Float) -> Void
+
+    @State private var localValue: Float
+    @State private var isDragging = false
+
+    init(label: String, value: Float, disabled: Bool, onLiveChange: @escaping (Float) -> Void, onCommit: @escaping (Float) -> Void) {
+        self.label = label
+        self.value = value
+        self.disabled = disabled
+        self.onLiveChange = onLiveChange
+        self.onCommit = onCommit
+        _localValue = State(initialValue: value)
+    }
+
+    private func snapped(_ v: Float) -> Float {
+        (v * 2).rounded() / 2
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text(label)
+                .font(.caption.monospacedDigit().weight(.semibold))
+                .frame(width: 36, alignment: .leading)
+            Slider(
+                value: Binding(
+                    get: { localValue },
+                    set: { newVal in
+                        localValue = newVal
+                        onLiveChange(snapped(newVal))
+                    }
+                ),
+                in: -12...12,
+                onEditingChanged: { editing in
+                    isDragging = editing
+                    if !editing {
+                        let finalVal = snapped(localValue)
+                        localValue = finalVal
+                        onCommit(finalVal)
+                    }
+                }
+            )
+            .disabled(disabled)
+            Text(String(format: "%+.0f", snapped(localValue)))
+                .font(.caption.monospacedDigit())
+                .foregroundColor(.secondary)
+                .frame(width: 30, alignment: .trailing)
+        }
+        .onChange(of: value) { newVal in
+            if !isDragging { localValue = newVal }
+        }
+        .onDisappear {
+            if isDragging {
+                isDragging = false
+                onCommit(snapped(localValue))
+            }
+        }
+    }
+}
+
+private struct SmoothLabeledSliderRow: View {
+    let title: String
+    let value: Float
+    let range: ClosedRange<Float>
+    let snapStep: Float
+    let disabled: Bool
+    let accentValue: Bool
+    let formatValue: (Float) -> String
+    let onLiveChange: (Float) -> Void
+    let onCommit: (Float) -> Void
+
+    @State private var localValue: Float
+    @State private var isDragging = false
+
+    init(title: String,
+         value: Float,
+         range: ClosedRange<Float>,
+         snapStep: Float,
+         disabled: Bool = false,
+         accentValue: Bool = false,
+         formatValue: @escaping (Float) -> String,
+         onLiveChange: @escaping (Float) -> Void,
+         onCommit: @escaping (Float) -> Void) {
+        self.title = title
+        self.value = value
+        self.range = range
+        self.snapStep = snapStep
+        self.disabled = disabled
+        self.accentValue = accentValue
+        self.formatValue = formatValue
+        self.onLiveChange = onLiveChange
+        self.onCommit = onCommit
+        _localValue = State(initialValue: value)
+    }
+
+    private func snapped(_ v: Float) -> Float {
+        guard snapStep > 0 else { return v }
+        return (v / snapStep).rounded() * snapStep
+    }
+
+    var body: some View {
+        VStack(spacing: 4) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text(formatValue(snapped(localValue)))
+                    .font(accentValue ? .subheadline.monospacedDigit().weight(.semibold) : .caption.monospacedDigit())
+                    .foregroundColor(accentValue ? .accentColor : .secondary)
+            }
+            Slider(
+                value: Binding(
+                    get: { localValue },
+                    set: { newVal in
+                        localValue = newVal
+                        onLiveChange(snapped(newVal))
+                    }
+                ),
+                in: range,
+                onEditingChanged: { editing in
+                    isDragging = editing
+                    if !editing {
+                        let finalVal = snapped(localValue)
+                        localValue = finalVal
+                        onCommit(finalVal)
+                    }
+                }
+            )
+            .disabled(disabled)
+        }
+        .padding(.vertical, 2)
+        .onChange(of: value) { newVal in
+            if !isDragging { localValue = newVal }
+        }
+        .onDisappear {
+            if isDragging {
+                isDragging = false
+                onCommit(snapped(localValue))
+            }
+        }
+    }
+}
+
+private struct SmoothBalanceSliderRow: View {
+    let value: Float
+    let disabled: Bool
+    let onLiveChange: (Float) -> Void
+    let onCommit: (Float) -> Void
+
+    @State private var localValue: Float
+    @State private var isDragging = false
+
+    init(value: Float, disabled: Bool, onLiveChange: @escaping (Float) -> Void, onCommit: @escaping (Float) -> Void) {
+        self.value = value
+        self.disabled = disabled
+        self.onLiveChange = onLiveChange
+        self.onCommit = onCommit
+        _localValue = State(initialValue: value)
+    }
+
+    private func snapped(_ v: Float) -> Float {
+        let r = (v * 20).rounded() / 20
+        return abs(r) < 0.04 ? 0 : r
+    }
+
+    var body: some View {
+        HStack {
+            Text("L")
+                .font(.caption.bold())
+                .foregroundColor(.secondary)
+            Slider(
+                value: Binding(
+                    get: { localValue },
+                    set: { newVal in
+                        localValue = newVal
+                        onLiveChange(snapped(newVal))
+                    }
+                ),
+                in: -1...1,
+                onEditingChanged: { editing in
+                    isDragging = editing
+                    if !editing {
+                        let finalVal = snapped(localValue)
+                        localValue = finalVal
+                        onCommit(finalVal)
+                    }
+                }
+            )
+            .disabled(disabled)
+            Text("R")
+                .font(.caption.bold())
+                .foregroundColor(.secondary)
+        }
+        .onChange(of: value) { newVal in
+            if !isDragging { localValue = newVal }
+        }
+        .onDisappear {
+            if isDragging {
+                isDragging = false
+                onCommit(snapped(localValue))
+            }
+        }
+    }
+}
+
 // MARK: - 10-Band Equalizer
 
 struct EqualizerView: View {
@@ -363,15 +573,16 @@ struct EqualizerView: View {
             List {
                 Section {
                     Toggle("Ekolayzer Aktif", isOn: $player.eqEnabled)
-                    HStack {
-                        Text("Ön Yükseltme")
-                        Spacer()
-                        Text(String(format: "%+.1f dB", player.preampGain))
-                            .font(.caption.monospacedDigit())
-                            .foregroundColor(.secondary)
-                    }
-                    Slider(value: $player.preampGain, in: -12...12, step: 0.5)
-                        .disabled(!player.eqEnabled)
+                    SmoothLabeledSliderRow(
+                        title: "Ön Yükseltme",
+                        value: player.preampGain,
+                        range: -12...12,
+                        snapStep: 0.5,
+                        disabled: !player.eqEnabled,
+                        formatValue: { String(format: "%+.1f dB", $0) },
+                        onLiveChange: { player.setLivePreamp($0) },
+                        onCommit: { player.preampGain = $0 }
+                    )
                 }
 
                 Section(header: Text("Hazır Profiller")) {
@@ -397,20 +608,13 @@ struct EqualizerView: View {
 
                 Section(header: Text("10 Bant (-12 dB / +12 dB)")) {
                     ForEach(0..<10, id: \.self) { i in
-                        HStack(spacing: 12) {
-                            Text(labels[i])
-                                .font(.caption.monospacedDigit().weight(.semibold))
-                                .frame(width: 36, alignment: .leading)
-                            Slider(value: Binding(
-                                get: { player.eqGains[i] },
-                                set: { player.setGain($0, band: i) }
-                            ), in: -12...12, step: 0.5)
-                            .disabled(!player.eqEnabled)
-                            Text(String(format: "%+.0f", player.eqGains[i]))
-                                .font(.caption.monospacedDigit())
-                                .foregroundColor(.secondary)
-                                .frame(width: 30, alignment: .trailing)
-                        }
+                        SmoothEQBandRow(
+                            label: labels[i],
+                            value: player.eqGains[i],
+                            disabled: !player.eqEnabled,
+                            onLiveChange: { player.setLiveEQBand(i, gain: $0) },
+                            onCommit: { player.setGain($0, band: i) }
+                        )
                     }
                 }
 
@@ -467,35 +671,40 @@ struct SoundEffectsSheet: View {
                     }
                     .disabled(!player.reverbEnabled && !player.eightDEnabled)
 
-                    HStack {
-                        Text("Yoğunluk")
-                        Spacer()
-                        Text("%\(Int(player.reverbWetDry))")
-                            .font(.caption.monospacedDigit())
-                            .foregroundColor(.secondary)
-                    }
-                    Slider(value: $player.reverbWetDry, in: 0...80, step: 2)
-                        .disabled(!player.reverbEnabled)
+                    SmoothLabeledSliderRow(
+                        title: "Yoğunluk",
+                        value: player.reverbWetDry,
+                        range: 0...80,
+                        snapStep: 1,
+                        disabled: !player.reverbEnabled,
+                        formatValue: { "%\(Int($0))" },
+                        onLiveChange: { player.setLiveReverbWetDry($0) },
+                        onCommit: { player.reverbWetDry = $0 }
+                    )
                 }
 
                 Section(header: Text("Hız ve Ton (Slowed+Reverb / Nightcore)")) {
-                    HStack {
-                        Text("Çalma Hızı")
-                        Spacer()
-                        Text(String(format: "%.2fx", player.rate))
-                            .font(.headline.monospacedDigit())
-                            .foregroundColor(.accentColor)
-                    }
-                    Slider(value: $player.rate, in: 0.5...2.0, step: 0.05)
+                    SmoothLabeledSliderRow(
+                        title: "Çalma Hızı",
+                        value: player.rate,
+                        range: 0.5...2.0,
+                        snapStep: 0.05,
+                        accentValue: true,
+                        formatValue: { String(format: "%.2fx", $0) },
+                        onLiveChange: { player.setLiveRate($0) },
+                        onCommit: { player.rate = $0 }
+                    )
 
-                    HStack {
-                        Text("Ton Kaydırma")
-                        Spacer()
-                        Text(String(format: "%+.1f yarım ton", player.pitch / 100))
-                            .font(.subheadline.monospacedDigit())
-                            .foregroundColor(.accentColor)
-                    }
-                    Slider(value: $player.pitch, in: -600...600, step: 50)
+                    SmoothLabeledSliderRow(
+                        title: "Ton Kaydırma",
+                        value: player.pitch,
+                        range: -600...600,
+                        snapStep: 50,
+                        accentValue: true,
+                        formatValue: { String(format: "%+.1f yarım ton", $0 / 100) },
+                        onLiveChange: { player.setLivePitch($0) },
+                        onCommit: { player.pitch = $0 }
+                    )
 
                     HStack(spacing: 8) {
                         Button("Slowed+Reverb") { player.applySlowedReverb() }
@@ -514,16 +723,12 @@ struct SoundEffectsSheet: View {
 
                 Section(header: Text("Kulaklık Sol / Sağ Denge"),
                         footer: Text(player.eightDEnabled ? "8D açıkken denge otomatik döner." : "Kulaklığın bir tarafı daha az ses veriyorsa buradan dengeleyebilirsin.")) {
-                    HStack {
-                        Text("L")
-                            .font(.caption.bold())
-                            .foregroundColor(.secondary)
-                        Slider(value: $player.stereoBalance, in: -1...1, step: 0.05)
-                            .disabled(player.eightDEnabled)
-                        Text("R")
-                            .font(.caption.bold())
-                            .foregroundColor(.secondary)
-                    }
+                    SmoothBalanceSliderRow(
+                        value: player.stereoBalance,
+                        disabled: player.eightDEnabled,
+                        onLiveChange: { player.setLiveStereoBalance($0) },
+                        onCommit: { player.stereoBalance = $0 }
+                    )
                     if abs(player.stereoBalance) > 0.01 {
                         Button("Ortala") { player.stereoBalance = 0 }
                     }
