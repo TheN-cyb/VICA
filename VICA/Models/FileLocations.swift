@@ -4,6 +4,7 @@ import CoreImage
 
 enum FileLocations {
     static let audioExtensions: Set<String> = ["mp3", "m4a", "aac", "wav", "aiff", "aif", "caf", "flac", "alac", "mp4", "m4b"]
+    static let videoExtensions: Set<String> = ["mp4", "mov", "m4v"]
 
     static var documents: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -64,6 +65,10 @@ enum FileLocations {
 
     static func isAudio(_ url: URL) -> Bool {
         audioExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    static func isVideo(_ url: URL) -> Bool {
+        videoExtensions.contains(url.pathExtension.lowercased())
     }
 
     static func directorySize(_ url: URL) -> Int64 {

@@ -21,7 +21,7 @@ struct PlayerView: View {
     var body: some View {
         GeometryReader { geo in
             let compact = geo.size.height < 690
-            let artSize = min(geo.size.width - 56, compact ? geo.size.height * 0.34 : 310)
+            let artSize = min(geo.size.width - 56, compact ? geo.size.height * 0.33 : 304)
 
             ZStack {
                 LinearGradient(colors: [bgColor.opacity(0.95), Color.black.opacity(0.96)],
@@ -29,7 +29,7 @@ struct PlayerView: View {
                     .ignoresSafeArea()
 
                 if let song = player.currentSong {
-                    VStack(spacing: compact ? 10 : 16) {
+                    VStack(spacing: compact ? 9 : 14) {
                         // Top bar + output device badge
                         HStack {
                             Button { dismiss() } label: {
@@ -59,6 +59,12 @@ struct PlayerView: View {
                             }
                             Spacer()
                             Menu {
+                                Button {
+                                    ui.requestVideoPicker()
+                                } label: {
+                                    Label("Film / Video Aç (Sinema Modu)", systemImage: "film.fill")
+                                }
+                                Divider()
                                 SongMenuItems(song: song)
                             } label: {
                                 Image(systemName: "ellipsis.circle.fill")
@@ -72,27 +78,67 @@ struct PlayerView: View {
                         Spacer(minLength: 2)
 
                         // Artwork
-                        ArtworkView(fileName: song.artworkFile, size: max(160, artSize), cornerRadius: 18, seed: song.title)
+                        ArtworkView(fileName: song.artworkFile, size: max(156, artSize), cornerRadius: 18, seed: song.title)
                             .scaleEffect(player.isPlaying ? 1.0 : 0.92)
                             .shadow(color: .black.opacity(0.5), radius: 20, y: 10)
                             .animation(.spring(response: 0.45, dampingFraction: 0.72), value: player.isPlaying)
 
-                        // Active sound effect chips
-                        if player.eightDEnabled || player.reverbEnabled || player.eqEnabled || player.loopA != nil {
+                        // One-Tap Listening Modes + Active DSP Engine Badges
+                        ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 6) {
-                                if player.eightDEnabled {
-                                    effectChip("8D", icon: "headphones") { showEffects = true }
+                                ForEach(ListeningProfile.allCases) { profile in
+                                    let isSelected = player.activeListeningProfile == profile
+                                    Button {
+                                        player.applyListeningProfile(profile)
+                                    } label: {
+                                        Label(profile.shortLabel, systemImage: profile.icon)
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundColor(.white)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(
+                                                Capsule().fill(
+                                                    isSelected
+                                                        ? Color.accentColor.opacity(0.92)
+                                                        : Color.white.opacity(0.13)
+                                                )
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
                                 }
-                                if player.reverbEnabled {
-                                    effectChip(player.reverbStyle.name, icon: "waveform") { showEffects = true }
+
+                                Button {
+                                    ui.requestVideoPicker()
+                                } label: {
+                                    Label("Film Aç", systemImage: "play.tv.fill")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundColor(.white)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(Capsule().fill(Color.orange.opacity(0.82)))
                                 }
-                                if player.eqEnabled {
-                                    effectChip("EQ", icon: "slider.vertical.3") { showEQ = true }
+                                .buttonStyle(.plain)
+
+                                if player.monoAudioEnabled {
+                                    effectChip("Mono", icon: "speaker.fill") { showEffects = true }
+                                }
+                                if player.crossfadeSeconds >= 1 {
+                                    effectChip(player.isCrossfading ? "Geçiş…" : "Crossfade \(Int(player.crossfadeSeconds))sn",
+                                               icon: "arrow.left.arrow.right") { showEffects = true }
+                                }
+                                if player.normalizationEnabled {
+                                    effectChip("Norm • \(player.normalizationLevel.shortLabel)", icon: "speaker.wave.3.fill") {
+                                        showEffects = true
+                                    }
+                                }
+                                if player.eqEnabled || player.bassBoost > 0.5 || player.clarityBoost > 0.5 || player.outputProfile != .flat {
+                                    effectChip(eqBadgeTitle, icon: "slider.vertical.3") { showEQ = true }
                                 }
                                 if player.loopA != nil {
                                     effectChip(player.loopB != nil ? "A-B" : "A…", icon: "repeat") { showEffects = true }
                                 }
                             }
+                            .padding(.horizontal, 2)
                         }
 
                         Spacer(minLength: 2)
@@ -193,9 +239,14 @@ struct PlayerView: View {
                         HStack {
                             PlayerToolButton(icon: "quote.bubble", active: false) { showLyrics = true }
                             Spacer()
-                            PlayerToolButton(icon: "slider.vertical.3", active: player.eqEnabled) { showEQ = true }
+                            PlayerToolButton(icon: "slider.vertical.3",
+                                             active: player.eqEnabled || player.bassBoost > 0.5 || player.clarityBoost > 0.5 || player.outputProfile != .flat) {
+                                showEQ = true
+                            }
                             Spacer()
                             PlayerToolButton(icon: "waveform.circle", active: player.hasActiveEffects) { showEffects = true }
+                            Spacer()
+                            PlayerToolButton(icon: "film", active: player.cinemaModeEnabled) { ui.requestVideoPicker() }
                             Spacer()
                             PlayerToolButton(icon: "moon.zzz", active: player.sleepTimerEnd != nil || player.sleepAtEndOfTrack) { showSleep = true }
                             Spacer()
@@ -221,7 +272,22 @@ struct PlayerView: View {
             }
         }
         .sheet(isPresented: $showSleep) { SleepTimerSheet().environmentObject(player).themed() }
-        .sheet(isPresented: $showEffects) { SoundEffectsSheet().environmentObject(player).themed() }
+        .sheet(isPresented: $showEffects) {
+            SoundEffectsSheet()
+                .environmentObject(player)
+                .environmentObject(ui)
+                .themed()
+        }
+    }
+
+    private var eqBadgeTitle: String {
+        if player.eqEnabled {
+            return "EQ • \(player.eqPreset)"
+        }
+        if player.outputProfile != .flat {
+            return player.outputProfile.shortLabel
+        }
+        return "Bas/Netlik"
     }
 
     private func effectChip(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
@@ -230,8 +296,8 @@ struct PlayerView: View {
                 .font(.caption2.weight(.bold))
                 .foregroundColor(.white)
                 .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(Capsule().fill(Color.accentColor.opacity(0.85)))
+                .padding(.vertical, 5)
+                .background(Capsule().fill(Color.white.opacity(0.20)))
         }
         .buttonStyle(.plain)
     }
@@ -260,7 +326,7 @@ private struct PlayerToolButton: View {
             Image(systemName: icon)
                 .font(.body.weight(.semibold))
                 .foregroundColor(active ? .accentColor : .white.opacity(0.75))
-                .frame(width: 34, height: 34)
+                .frame(width: 32, height: 34)
         }
     }
 }
@@ -315,7 +381,9 @@ struct QueueSheetView: View {
                         Button("Temizle") { player.clearUpNext() }
                             .font(.caption)
                     }
-                }) {
+                }, footer: Text(player.autoplayEnabled
+                                ? "Otomatik çalma açık: sıra bittiğinde kütüphanendeki benzer şarkılarla kesintisiz devam eder."
+                                : "Otomatik çalma kapalı.")) {
                     if player.upNext.isEmpty {
                         Text("Sırada başka şarkı yok.")
                             .foregroundColor(.secondary)
@@ -352,7 +420,7 @@ struct QueueSheetView: View {
 
 // MARK: - Smooth Local-State Sliders (60 FPS on iOS 15 without global redraws)
 
-private struct SmoothEQBandRow: View {
+struct SmoothEQBandRow: View {
     let label: String
     let value: Float
     let disabled: Bool
@@ -416,7 +484,7 @@ private struct SmoothEQBandRow: View {
     }
 }
 
-private struct SmoothLabeledSliderRow: View {
+struct SmoothLabeledSliderRow: View {
     let title: String
     let value: Float
     let range: ClosedRange<Float>
@@ -498,7 +566,7 @@ private struct SmoothLabeledSliderRow: View {
     }
 }
 
-private struct SmoothBalanceSliderRow: View {
+struct SmoothBalanceSliderRow: View {
     let value: Float
     let disabled: Bool
     let onLiveChange: (Float) -> Void
@@ -560,21 +628,67 @@ private struct SmoothBalanceSliderRow: View {
     }
 }
 
-// MARK: - 10-Band Equalizer
+// MARK: - 10-Band Equalizer, Custom Presets, Output Profile & Enhancers
 
 struct EqualizerView: View {
     @EnvironmentObject var player: AudioPlayer
     @Environment(\.dismiss) private var dismiss
+
+    @State private var showSavePresetSheet = false
+    @State private var customPresetDraft = ""
 
     private let labels = ["32", "64", "125", "250", "500", "1K", "2K", "4K", "8K", "16K"]
 
     var body: some View {
         NavigationView {
             List {
-                Section {
+                Section(header: Text("Ses İyileştiriciler ve Çıkış Profili"),
+                        footer: Text(player.outputProfile.subtitle)) {
+                    Picker("Çıkış Profili", selection: $player.outputProfile) {
+                        ForEach(AudioOutputProfile.allCases) { profile in
+                            Label(profile.rawValue, systemImage: profile.icon).tag(profile)
+                        }
+                    }
+
+                    if player.outputProfile != player.recommendedOutputProfile {
+                        Button {
+                            player.applyRecommendedOutputProfile()
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "sparkles")
+                                Text("\(player.outputRouteName) için Önerileni Uygula (\(player.recommendedOutputProfile.shortLabel))")
+                                    .font(.footnote.weight(.medium))
+                            }
+                        }
+                    }
+
+                    SmoothLabeledSliderRow(
+                        title: "Alt-Bas Güçlendirme (Sub-Bass)",
+                        value: player.bassBoost,
+                        range: 0...100,
+                        snapStep: 1,
+                        accentValue: player.bassBoost > 0,
+                        formatValue: { "%\(Int($0))" },
+                        onLiveChange: { player.setLiveBassBoost($0) },
+                        onCommit: { player.bassBoost = $0 }
+                    )
+
+                    SmoothLabeledSliderRow(
+                        title: "Netlik ve Tiz Parlaklığı (Clarity)",
+                        value: player.clarityBoost,
+                        range: 0...100,
+                        snapStep: 1,
+                        accentValue: player.clarityBoost > 0,
+                        formatValue: { "%\(Int($0))" },
+                        onLiveChange: { player.setLiveClarityBoost($0) },
+                        onCommit: { player.clarityBoost = $0 }
+                    )
+                }
+
+                Section(header: Text("10 Bant Ekolayzer")) {
                     Toggle("Ekolayzer Aktif", isOn: $player.eqEnabled)
                     SmoothLabeledSliderRow(
-                        title: "Ön Yükseltme",
+                        title: "Ön Yükseltme (Preamp)",
                         value: player.preampGain,
                         range: -12...12,
                         snapStep: 0.5,
@@ -585,7 +699,68 @@ struct EqualizerView: View {
                     )
                 }
 
-                Section(header: Text("Hazır Profiller")) {
+                Section(header: HStack {
+                    Text("Hazır ve Özel Profiller")
+                    Spacer()
+                    Button {
+                        customPresetDraft = (player.eqPreset == "Özel" || EQPreset.all.contains(where: { $0.name == player.eqPreset }))
+                            ? ""
+                            : player.eqPreset
+                        showSavePresetSheet = true
+                    } label: {
+                        Label("Profili Kaydet", systemImage: "plus.circle.fill")
+                            .font(.caption.weight(.semibold))
+                    }
+                }) {
+                    if !player.customEQPresets.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Özel Profillerim (Silmek için basılı tut)")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(player.customEQPresets) { custom in
+                                        HStack(spacing: 6) {
+                                            Button {
+                                                player.applyCustomPreset(custom)
+                                            } label: {
+                                                Text(custom.name)
+                                                    .font(.subheadline.weight(.semibold))
+                                            }
+                                            .buttonStyle(.plain)
+
+                                            Button {
+                                                player.deleteCustomPreset(custom.id)
+                                            } label: {
+                                                Image(systemName: "xmark.circle.fill")
+                                                    .font(.caption)
+                                                    .opacity(0.8)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 7)
+                                        .background(Capsule().fill(player.eqPreset == custom.name ? Color.accentColor : Color.accentColor.opacity(0.16)))
+                                        .foregroundColor(player.eqPreset == custom.name ? .white : .accentColor)
+                                        .contextMenu {
+                                            Button {
+                                                player.applyCustomPreset(custom)
+                                            } label: {
+                                                Label("Uygula", systemImage: "checkmark")
+                                            }
+                                            Button(role: .destructive) {
+                                                player.deleteCustomPreset(custom.id)
+                                            } label: {
+                                                Label("Özel Profili Sil", systemImage: "trash")
+                                            }
+                                        }
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                    }
+
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(EQPreset.all) { preset in
@@ -606,7 +781,7 @@ struct EqualizerView: View {
                     }
                 }
 
-                Section(header: Text("10 Bant (-12 dB / +12 dB)")) {
+                Section(header: Text("Frekans Bantları (-12 dB / +12 dB)")) {
                     ForEach(0..<10, id: \.self) { i in
                         SmoothEQBandRow(
                             label: labels[i],
@@ -619,37 +794,172 @@ struct EqualizerView: View {
                 }
 
                 Section {
-                    Button("Sıfırla (Düz)") {
+                    Button("Tüm EQ ve İyileştiricileri Sıfırla") {
                         player.applyPreset(EQPreset.all[0])
                         player.preampGain = 0
+                        player.bassBoost = 0
+                        player.clarityBoost = 0
+                        player.outputProfile = .flat
                     }
                 }
             }
-            .navigationTitle("Ekolayzer")
+            .navigationTitle("Ekolayzer ve Ses")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Bitti") { dismiss() } }
+            }
+            .sheet(isPresented: $showSavePresetSheet) {
+                NameInputSheet(
+                    title: "Özel EQ Profili Kaydet",
+                    placeholder: "Profil adı (ör. Arabada Bas)",
+                    text: $customPresetDraft
+                ) { name in
+                    player.saveCustomPreset(name: name)
+                }
+                .themed()
             }
         }
     }
 }
 
-// MARK: - 8D Audio, Reverb, Speed/Pitch, Balance & A-B Loop
+// MARK: - Listening Modes, Scene-Aware Cinema Studio, Deep 8D, Reverb & Loop
 
 struct SoundEffectsSheet: View {
     @EnvironmentObject var player: AudioPlayer
+    @EnvironmentObject var ui: UIState
     @Environment(\.dismiss) private var dismiss
+
+    private let gridColumns = [
+        GridItem(.flexible(), spacing: 8),
+        GridItem(.flexible(), spacing: 8)
+    ]
 
     var body: some View {
         NavigationView {
             Form {
-                Section(header: Text("8D Ses Efekti"),
-                        footer: Text(player.isHeadphonesConnected
-                                     ? "Kulaklık bağlı — 8D ses efekti başının etrafında 360° döner."
-                                     : "En iyi 8D deneyimi için kulaklık takmanı öneririz.")) {
+                // MARK: - 1. Tek Dokunuşlu Profesyonel Dinleme Modları
+                Section(
+                    header: Text("Hızlı Dinleme Modları"),
+                    footer: Text(player.activeListeningProfile.subtitle)
+                ) {
+                    LazyVGrid(columns: gridColumns, spacing: 8) {
+                        ForEach(ListeningProfile.allCases) { mode in
+                            let active = player.activeListeningProfile == mode
+                            Button {
+                                player.applyListeningProfile(mode)
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: mode.icon)
+                                        .font(.subheadline.weight(.semibold))
+                                    Text(mode.rawValue)
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 10)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(active ? Color.accentColor : Color.secondary.opacity(0.14))
+                                )
+                                .foregroundColor(active ? .white : .primary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                if player.monoAudioEnabled {
+                    Section {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundColor(.orange)
+                                Text("Mono Ses Aktif")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            Text("L ve R kanalları tek kulaklık için birleştirildiğinden 8D Binaural dönüş ve Sol/Sağ denge geçici olarak devre dışıdır.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            Button("Mono Sesi Kapat (Stereo'ya Dön)") {
+                                player.monoAudioEnabled = false
+                                Haptics.light()
+                            }
+                            .font(.caption.weight(.semibold))
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                // MARK: - 2. Sahneye Duyarlı Sinema / Film Modu
+                Section(
+                    header: Text("Sinema / Film Modu (Sahneye Duyarlı DSP)"),
+                    footer: Text("Diyalog anlarında yankıyı otomatik kısarak konuşmaları netleştirir; aksiyon ve müzik yükselişlerinde 2.2 kHz koyu sinema salonu derinliğini ve LFE alt-bası dinamik açar.")
+                ) {
+                    Toggle(isOn: $player.cinemaModeEnabled) {
+                        Label("Sinema Modu", systemImage: "film.fill")
+                    }
+
+                    Toggle(isOn: $player.nightCinemaEnabled) {
+                        Label("Gece Sineması (Night DRC)", systemImage: "moon.stars.fill")
+                    }
+
+                    Button {
+                        dismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                            ui.requestVideoPicker()
+                        }
+                    } label: {
+                        Label("Film / Video Aç (Sinema Modu)", systemImage: "play.tv.fill")
+                    }
+
+                    if player.cinemaModeEnabled {
+                        SmoothLabeledSliderRow(
+                            title: "Derinlik ve Atmosfer",
+                            value: player.cinemaDepth,
+                            range: 0...100,
+                            snapStep: 1,
+                            accentValue: true,
+                            formatValue: { "%\(Int($0))" },
+                            onLiveChange: { player.setLiveCinemaDepth($0) },
+                            onCommit: { player.cinemaDepth = $0 }
+                        )
+
+                        SmoothLabeledSliderRow(
+                            title: "Diyalog Netliği",
+                            value: player.cinemaDialogueClarity,
+                            range: 0...100,
+                            snapStep: 1,
+                            accentValue: true,
+                            formatValue: { "%\(Int($0))" },
+                            onLiveChange: { player.setLiveCinemaDialogueClarity($0) },
+                            onCommit: { player.cinemaDialogueClarity = $0 }
+                        )
+
+                        SmoothLabeledSliderRow(
+                            title: "Sinema LFE Bas",
+                            value: player.cinemaLFELevel,
+                            range: 0...100,
+                            snapStep: 1,
+                            accentValue: true,
+                            formatValue: { "%\(Int($0))" },
+                            onLiveChange: { player.setLiveCinemaLFELevel($0) },
+                            onCommit: { player.cinemaLFELevel = $0 }
+                        )
+                    }
+                }
+
+                // MARK: - 3. Gerçek Derin 8D / 3D Binaural Ses
+                Section(
+                    header: Text("Gerçek Derin 8D / 3D Binaural Ses"),
+                    footer: Text(eightDFooterText)
+                ) {
                     Toggle(isOn: $player.eightDEnabled) {
                         Label("8D Ses Modu", systemImage: "headphones")
                     }
+                    .disabled(player.monoAudioEnabled)
+
                     if player.eightDEnabled {
                         Picker("Dönüş Hızı", selection: $player.eightDSpeed) {
                             ForEach(EightDSpeed.allCases) { speed in
@@ -657,22 +967,53 @@ struct SoundEffectsSheet: View {
                             }
                         }
                         .pickerStyle(.segmented)
+                        .disabled(player.monoAudioEnabled)
+
+                        SmoothLabeledSliderRow(
+                            title: "Derinlik ve Oda Genişliği",
+                            value: player.eightDDepth,
+                            range: 0...100,
+                            snapStep: 1,
+                            disabled: player.monoAudioEnabled,
+                            accentValue: true,
+                            formatValue: { "%\(Int($0))" },
+                            onLiveChange: { player.setLiveEightDDepth($0) },
+                            onCommit: { player.eightDDepth = $0 }
+                        )
+
+                        Picker("Mesafe (Sahne)", selection: $player.eightDDistance) {
+                            ForEach(EightDDistance.allCases) { dist in
+                                Text(dist.rawValue).tag(dist)
+                            }
+                        }
+                        .disabled(player.monoAudioEnabled)
+
+                        Picker("Yörünge Modu", selection: $player.eightDOrbit) {
+                            ForEach(EightDOrbit.allCases) { orbit in
+                                Label(orbit.rawValue, systemImage: orbit.icon).tag(orbit)
+                            }
+                        }
+                        .disabled(player.monoAudioEnabled)
                     }
                 }
 
-                Section(header: Text("Yankı / Reverb")) {
+                // MARK: - 4. Sabit Oda Yankısı / Reverb
+                Section(
+                    header: Text("Sabit Oda Yankısı / Reverb"),
+                    footer: Text(reverbFooterText)
+                ) {
                     Toggle(isOn: $player.reverbEnabled) {
-                        Label("Reverb Aktif", systemImage: "waveform")
+                        Label("Özel Reverb Aktif", systemImage: "waveform")
                     }
                     Picker("Ortam", selection: $player.reverbStyle) {
                         ForEach(ReverbStyle.allCases) { style in
                             Text(style.name).tag(style)
                         }
                     }
-                    .disabled(!player.reverbEnabled && !player.eightDEnabled)
+                    .disabled(!player.reverbEnabled)
 
                     SmoothLabeledSliderRow(
-                        title: "Yoğunluk",
+                        title: "Yankı Yoğunluğu",
                         value: player.reverbWetDry,
                         range: 0...80,
                         snapStep: 1,
@@ -683,6 +1024,7 @@ struct SoundEffectsSheet: View {
                     )
                 }
 
+                // MARK: - 5. Hız ve Ton
                 Section(header: Text("Hız ve Ton (Slowed+Reverb / Nightcore)")) {
                     SmoothLabeledSliderRow(
                         title: "Çalma Hızı",
@@ -721,11 +1063,38 @@ struct SoundEffectsSheet: View {
                     .font(.caption)
                 }
 
-                Section(header: Text("Kulaklık Sol / Sağ Denge"),
-                        footer: Text(player.eightDEnabled ? "8D açıkken denge otomatik döner." : "Kulaklığın bir tarafı daha az ses veriyorsa buradan dengeleyebilirsin.")) {
+                // MARK: - 6. Geçiş ve Ses Düzeyi
+                Section(header: Text("Geçiş ve Ses Düzeyi (Hızlı Erişim)")) {
+                    SmoothLabeledSliderRow(
+                        title: "Crossfade (Çapraz Geçiş)",
+                        value: player.crossfadeSeconds,
+                        range: 0...12,
+                        snapStep: 1,
+                        accentValue: player.crossfadeSeconds >= 1,
+                        formatValue: { $0 < 1 ? "Kapalı" : "\(Int($0)) sn" },
+                        onLiveChange: { player.setLiveCrossfade($0) },
+                        onCommit: { player.crossfadeSeconds = $0 }
+                    )
+
+                    Toggle("Ses Normalleştirme", isOn: $player.normalizationEnabled)
+                    if player.normalizationEnabled {
+                        Picker("Ses Seviyesi", selection: $player.normalizationLevel) {
+                            ForEach(NormalizationLevel.allCases) { lvl in
+                                Text(lvl.rawValue).tag(lvl)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                }
+
+                // MARK: - 7. Kulaklık Sol / Sağ Denge & A-B Tekrar
+                Section(
+                    header: Text("Kulaklık Sol / Sağ Denge"),
+                    footer: Text(balanceFooterText)
+                ) {
                     SmoothBalanceSliderRow(
                         value: player.stereoBalance,
-                        disabled: player.eightDEnabled,
+                        disabled: player.isEightDEffectivelyActive || player.monoAudioEnabled,
                         onLiveChange: { player.setLiveStereoBalance($0) },
                         onCommit: { player.stereoBalance = $0 }
                     )
@@ -765,17 +1134,49 @@ struct SoundEffectsSheet: View {
                 }
 
                 Section {
-                    Button("Tüm Efektleri Sıfırla", role: .destructive) {
+                    Button("Tüm Ses Efektlerini Sıfırla", role: .destructive) {
                         player.resetEffects()
                     }
                 }
             }
-            .navigationTitle("8D ve Ses Efektleri")
+            .navigationTitle("Sinema, 8D ve Efektler")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Bitti") { dismiss() } }
             }
         }
+    }
+
+    private var reverbFooterText: String {
+        if player.cinemaModeEnabled {
+            return "Sinema Modu açıkken 2.2 kHz koyu salon yankısı sahneye göre otomatik yönetilir."
+        }
+        if player.isEightDEffectivelyActive && !player.reverbEnabled {
+            return "8D açıkken sabit geniş salon yankısı (\(player.eightDDistance.shortLabel)) sahneyi panner'dan bağımsız sarar."
+        }
+        return "Şarkıya sabit akustik salon derinliği ekler."
+    }
+
+    private var eightDFooterText: String {
+        if player.eightDEnabled {
+            let prefix = player.isHeadphonesConnected
+                ? "HRTFHQ 3D + Alt-Bas Çapası (<88 Hz merkezde) aktif."
+                : "En gerçekçi binaural derinlik için kulaklık takmanı öneririz."
+            return "\(prefix) \(player.eightDOrbit.subtitle)."
+        }
+        return player.isHeadphonesConnected
+            ? "Kulaklık bağlı — kafa arkası filtreleme, merkez alt-bas çapası ve sabit salon derinliğiyle gerçek 3D sahne oluşturur."
+            : "En iyi 8D binaural deneyimi için kulaklık takmanı öneririz."
+    }
+
+    private var balanceFooterText: String {
+        if player.monoAudioEnabled {
+            return "Mono Ses açıkken sağ ve sol kulaklığa eşit birleşik sinyal gönderilir."
+        }
+        if player.isEightDEffectivelyActive {
+            return "8D açıkken ses sahnesi 3 boyutlu yörüngede otomatik hareket eder."
+        }
+        return "Kulaklığın bir tarafı daha az ses veriyorsa buradan dengeleyebilirsin."
     }
 }
 

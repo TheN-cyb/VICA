@@ -1,7 +1,18 @@
 import SwiftUI
+import UIKit
+
+/// Locks the music app to Portrait everywhere except when CinemaVideoPlayerView enables Landscape.
+final class AppOrientationDelegate: NSObject, UIApplicationDelegate {
+    static var orientationMask: UIInterfaceOrientationMask = .portrait
+
+    func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        AppOrientationDelegate.orientationMask
+    }
+}
 
 @main
 struct VICAApp: App {
+    @UIApplicationDelegateAdaptor(AppOrientationDelegate.self) private var appDelegate
     @StateObject private var library = LibraryStore.shared
     @StateObject private var player = AudioPlayer.shared
     @StateObject private var downloads = DownloadManager.shared
@@ -18,7 +29,12 @@ struct VICAApp: App {
                 .themed()
                 .onOpenURL { url in
                     if url.isFileURL {
-                        library.importOpenedURL(url)
+                        let ext = url.pathExtension.lowercased()
+                        if ext == "mov" || ext == "m4v" {
+                            ui.openCinemaVideo(url)
+                        } else {
+                            library.importOpenedURL(url)
+                        }
                     } else if let id = YouTubeBrowserModel.extractVideoID(from: url.absoluteString) {
                         downloads.download(videoID: id, pageTitle: nil)
                         ui.selectedTab = .downloads
@@ -54,6 +70,8 @@ final class UIState: ObservableObject {
     @Published var songsToDelete: [Song] = []
     @Published var showDeleteConfirm = false
     @Published var shareURL: ShareItem?
+    @Published var showVideoPicker = false
+    @Published var activeCinemaVideo: CinemaVideoItem?
 
     enum Tab: Hashable {
         case library, search, youtube, downloads, settings
@@ -69,6 +87,11 @@ final class UIState: ObservableObject {
         let url: URL
     }
 
+    struct CinemaVideoItem: Identifiable, Equatable {
+        let id = UUID()
+        let url: URL
+    }
+
     func addToPlaylist(_ songs: [Song]) {
         playlistTarget = PlaylistTarget(songs: songs)
     }
@@ -80,6 +103,28 @@ final class UIState: ObservableObject {
 
     func share(_ song: Song) {
         shareURL = ShareItem(url: song.fileURL)
+    }
+
+    func requestVideoPicker() {
+        if showPlayer {
+            showPlayer = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                self.showVideoPicker = true
+            }
+        } else {
+            showVideoPicker = true
+        }
+    }
+
+    func openCinemaVideo(_ url: URL) {
+        if showPlayer {
+            showPlayer = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                self.activeCinemaVideo = CinemaVideoItem(url: url)
+            }
+        } else {
+            activeCinemaVideo = CinemaVideoItem(url: url)
+        }
     }
 }
 

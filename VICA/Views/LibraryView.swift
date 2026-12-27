@@ -68,13 +68,48 @@ struct LibraryView: View {
                     Section {
                         EmptyStateView(icon: "music.note.list",
                                        title: "Kütüphanen boş",
-                                       message: "Sağ üstteki + ile Dosyalar'dan müzik ekle, YouTube sekmesinden şarkı indir ya da Dosyalar uygulamasında \"VICA\" klasörüne müzik at.")
+                                       message: "Sağ üstteki + ile Dosyalar'dan müzik ekle, Film/Video açarak Sinema Modunda izle ya da YouTube sekmesinden şarkı indir.")
                         Button { showImporter = true } label: {
                             Label("Dosyalardan Müzik Ekle", systemImage: "folder.badge.plus")
+                        }
+                        Button { ui.requestVideoPicker() } label: {
+                            Label("Film / Video Aç (Sinema Modu)", systemImage: "film.fill")
                         }
                         Button { ui.selectedTab = .youtube } label: {
                             Label("YouTube'dan İndir", systemImage: "play.rectangle.fill")
                         }
+                    }
+                }
+
+                // Cinema Video Player Quick Launch Card
+                Section {
+                    Button {
+                        ui.requestVideoPicker()
+                    } label: {
+                        HStack(spacing: 14) {
+                            Image(systemName: "film.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundColor(.white)
+                                .frame(width: 32, height: 32)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(LinearGradient(colors: [.orange, .pink], startPoint: .topLeading, endPoint: .bottomTrailing))
+                                )
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Film / Video Aç (Sinema Modu)")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundColor(.primary)
+                                Text("MP4 / MOV videoları sahneye duyarlı Sinema DSP & 8D ile izle")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.secondary)
+                        }
+                        .padding(.vertical, 2)
                     }
                 }
 
@@ -140,7 +175,8 @@ struct LibraryView: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Menu {
-                        Button { showImporter = true } label: { Label("Dosyalardan Ekle", systemImage: "doc.badge.plus") }
+                        Button { showImporter = true } label: { Label("Dosyalardan Müzik Ekle", systemImage: "doc.badge.plus") }
+                        Button { ui.requestVideoPicker() } label: { Label("Film / Video Aç (Sinema Modu)", systemImage: "film.fill") }
                         Button { library.scanDocuments(silent: false) } label: { Label("VICA Klasörünü Tara", systemImage: "arrow.clockwise") }
                         Button { ui.selectedTab = .youtube } label: { Label("YouTube'dan İndir", systemImage: "play.rectangle") }
                         Button { showHelp = true } label: { Label("Müzik Nasıl Eklenir?", systemImage: "questionmark.circle") }
@@ -163,7 +199,7 @@ struct LibraryView: View {
             .alert("Müzik Nasıl Eklenir?", isPresented: $showHelp) {
                 Button("Tamam", role: .cancel) {}
             } message: {
-                Text("1) + → Dosyalardan Ekle ile iCloud/telefondaki MP3, M4A, WAV, FLAC dosyalarını veya klasörleri seç.\n\n2) Dosyalar uygulaması → iPhone'umda → VICA klasörüne müzik at, sonra listeyi aşağı çek.\n\n3) Bilgisayardan: iTunes/Finder → Dosya Paylaşımı → VICA.\n\n4) Herhangi bir uygulamada ses dosyasını paylaş → VICA.\n\n5) YouTube sekmesinden şarkı açıp İndir'e bas veya Oto İndir'i aç.")
+                Text("1) + → Dosyalardan Müzik Ekle ile iCloud/telefondaki MP3, M4A, WAV, FLAC dosyalarını veya klasörleri seç.\n\n2) Film / Video Aç (Sinema Modu) ile telefonundaki MP4/MOV filmleri sahneye duyarlı Sinema DSP ile izle.\n\n3) Dosyalar uygulaması → iPhone'umda → VICA klasörüne müzik at, sonra listeyi aşağı çek.\n\n4) Bilgisayardan: iTunes/Finder → Dosya Paylaşımı → VICA.\n\n5) YouTube sekmesinden şarkı açıp İndir'e bas veya Oto İndir'i aç.")
             }
         }
         .navigationViewStyle(.stack)

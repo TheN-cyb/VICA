@@ -38,6 +38,8 @@ targets:
         UIStatusBarStyle: UIStatusBarStyleLightContent
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
         NSPhotoLibraryUsageDescription: "Şarkılara kapak fotoğrafı eklemek için fotoğraflarına erişim gerekiyor."
@@ -55,6 +57,9 @@ targets:
               - public.mpeg-4-audio
               - com.microsoft.waveform-audio
               - org.xiph.flac
+              - public.movie
+              - public.mpeg-4
+              - com.apple.quicktime-movie
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.enes.vica

@@ -4,6 +4,7 @@ struct SettingsView: View {
     @EnvironmentObject var library: LibraryStore
     @EnvironmentObject var player: AudioPlayer
     @EnvironmentObject var downloads: DownloadManager
+    @EnvironmentObject var ui: UIState
 
     @AppStorage("accentIndex") private var accentIndex = 0
     @AppStorage("appearance") private var appearance = 1
@@ -20,6 +21,7 @@ struct SettingsView: View {
     var body: some View {
         NavigationView {
             Form {
+                // MARK: - Görünüm
                 Section(header: Text("Görünüm")) {
                     Picker("Tema", selection: $appearance) {
                         Text("Sistem").tag(0)
@@ -56,37 +58,160 @@ struct SettingsView: View {
                     }
                 }
 
-                Section(header: Text("Kulaklık ve Ses")) {
-                    HStack {
-                        Label("Ses Çıkışı", systemImage: player.outputRouteIcon)
-                        Spacer()
-                        Text(player.outputRouteName)
-                            .foregroundColor(player.isHeadphonesConnected ? .accentColor : .secondary)
-                            .lineLimit(1)
-                    }
-                    Button { showEffects = true } label: {
-                        HStack {
-                            Label("8D Ses, Reverb ve Denge", systemImage: "headphones")
-                            Spacer()
-                            Text(player.eightDEnabled ? "8D Açık" : (player.reverbEnabled ? player.reverbStyle.name : "Kapalı"))
+                // MARK: - Oynatma (Spotify Düzeni)
+                Section(
+                    header: Text("Oynatma"),
+                    footer: Text(playbackSectionFooter)
+                ) {
+                    SmoothLabeledSliderRow(
+                        title: "Crossfade (Çapraz Geçiş)",
+                        value: player.crossfadeSeconds,
+                        range: 0...12,
+                        snapStep: 1,
+                        accentValue: player.crossfadeSeconds >= 1,
+                        formatValue: { $0 < 1 ? "Kapalı" : "\(Int($0)) sn" },
+                        onLiveChange: { player.setLiveCrossfade($0) },
+                        onCommit: { player.crossfadeSeconds = $0 }
+                    )
+
+                    Toggle("Aralıksız Çalma (Gapless)", isOn: $player.gaplessPlaybackEnabled)
+                    Toggle("Otomatik Çalma (Autoplay)", isOn: $player.autoplayEnabled)
+                    Toggle("Yumuşak Başlat / Duraklat (Anti-Pop)", isOn: $player.smoothTransitionsEnabled)
+                    Toggle("Mono Ses (Sol + Sağ Birleştir)", isOn: $player.monoAudioEnabled)
+
+                    if player.monoAudioEnabled && (player.eightDEnabled || abs(player.stereoBalance) > 0.01) {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundColor(.orange)
+                                .font(.footnote)
+                            Text("Mono Ses açıkken 8D dönüş ve Sol/Sağ kulaklık dengesi otomatik olarak askıya alınır.")
+                                .font(.caption)
                                 .foregroundColor(.secondary)
                         }
+                        .padding(.vertical, 2)
                     }
-                    Button { showEQ = true } label: {
-                        HStack {
-                            Label("10 Bant Ekolayzer", systemImage: "slider.vertical.3")
-                            Spacer()
-                            Text(player.eqEnabled ? player.eqPreset : "Kapalı")
-                                .foregroundColor(.secondary)
-                        }
-                    }
+
                     Toggle("Kulaklık çıkınca otomatik duraklat", isOn: $player.pauseOnHeadphoneDisconnect)
                     Toggle("Uyku zamanlayıcısında yumuşak kısma", isOn: $player.sleepFadeOut)
                     Toggle("Titreşim Geri Bildirimi", isOn: $hapticsEnabled)
                 }
 
-                Section(header: Text("İnternet ve Veri Tasarrufu"),
-                        footer: Text("Veri Tasarrufu kalitesi ve YouTube otomatik oynatma engelleme, mobil veride çok daha az internet harcamanı sağlar.")) {
+                // MARK: - Ses Kalitesi, Sinema ve Normalleştirme
+                Section(
+                    header: Text("Ses Kalitesi, Sinema ve Normalleştirme"),
+                    footer: Text(normalizationSectionFooter)
+                ) {
+                    HStack {
+                        Label("Aktif Çıkış", systemImage: player.outputRouteIcon)
+                        Spacer()
+                        Text(player.outputRouteName)
+                            .foregroundColor(player.isHeadphonesConnected ? .accentColor : .secondary)
+                            .lineLimit(1)
+                    }
+
+                    Picker(
+                        "Dinleme Modu",
+                        selection: Binding(
+                            get: { player.activeListeningProfile },
+                            set: { player.applyListeningProfile($0) }
+                        )
+                    ) {
+                        ForEach(ListeningProfile.allCases) { mode in
+                            Label(mode.rawValue, systemImage: mode.icon).tag(mode)
+                        }
+                    }
+
+                    Picker("Çıkış Profili", selection: $player.outputProfile) {
+                        ForEach(AudioOutputProfile.allCases) { profile in
+                            Text(profile.rawValue).tag(profile)
+                        }
+                    }
+
+                    if player.outputProfile != player.recommendedOutputProfile {
+                        Button {
+                            player.applyRecommendedOutputProfile()
+                        } label: {
+                            Label("Bağlı Cihaz İçin Önerileni Seç (\(player.recommendedOutputProfile.shortLabel))",
+                                  systemImage: "sparkles")
+                                .font(.footnote)
+                        }
+                    }
+
+                    Toggle("Ses Düzeyi Normalleştirme", isOn: $player.normalizationEnabled)
+
+                    if player.normalizationEnabled {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("Ses Seviyesi")
+                                Spacer()
+                                if player.currentSong != nil && !player.isPlayingExternalVideo {
+                                    Text(String(format: "Aktif denge: %+.1f dB", player.currentTrackGainDb))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                            Picker("Ses Seviyesi", selection: $player.normalizationLevel) {
+                                ForEach(NormalizationLevel.allCases) { level in
+                                    Text(level.rawValue).tag(level)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                        }
+                        .padding(.vertical, 2)
+                    }
+
+                    SmoothLabeledSliderRow(
+                        title: "Alt-Bas Güçlendirme",
+                        value: player.bassBoost,
+                        range: 0...100,
+                        snapStep: 1,
+                        accentValue: player.bassBoost > 0,
+                        formatValue: { "%\(Int($0))" },
+                        onLiveChange: { player.setLiveBassBoost($0) },
+                        onCommit: { player.bassBoost = $0 }
+                    )
+
+                    SmoothLabeledSliderRow(
+                        title: "Netlik ve Tiz Parlaklığı",
+                        value: player.clarityBoost,
+                        range: 0...100,
+                        snapStep: 1,
+                        accentValue: player.clarityBoost > 0,
+                        formatValue: { "%\(Int($0))" },
+                        onLiveChange: { player.setLiveClarityBoost($0) },
+                        onCommit: { player.clarityBoost = $0 }
+                    )
+
+                    Button { showEQ = true } label: {
+                        HStack {
+                            Label("10 Bant Ekolayzer", systemImage: "slider.vertical.3")
+                            Spacer()
+                            Text(eqSummaryText)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Button { showEffects = true } label: {
+                        HStack {
+                            Label("Sinema, 8D Binaural ve Reverb Stüdyosu", systemImage: "film.fill")
+                            Spacer()
+                            Text(spatialSummaryText)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Button { ui.requestVideoPicker() } label: {
+                        Label("Film / Video Aç (Sinema Modu)", systemImage: "play.tv.fill")
+                    }
+                }
+
+                // MARK: - İndirme Kalitesi ve Veri Tasarrufu
+                Section(
+                    header: Text("İndirme Kalitesi ve Veri Tasarrufu"),
+                    footer: Text("Veri Tasarrufu kalitesi ve YouTube otomatik oynatma engelleme, mobil veride çok daha az internet harcamanı sağlar.")
+                ) {
                     Picker("İndirme Ses Kalitesi", selection: $downloads.quality) {
                         ForEach(AudioDownloadQuality.allCases) { q in
                             Text(q.rawValue).tag(q)
@@ -96,6 +221,7 @@ struct SettingsView: View {
                     Toggle("YouTube Veri Tasarrufu (Oto oynatma kapalı)", isOn: $ytDataSaver)
                 }
 
+                // MARK: - YouTube ve Otomasyon
                 Section(header: Text("YouTube ve Otomasyon")) {
                     Toggle("Varsayılan olarak YouTube Music aç", isOn: $ytMusicDefault)
                     Toggle("Video açınca otomatik indir (Oto İndir)", isOn: $downloads.autoDownloadFromBrowser)
@@ -116,6 +242,7 @@ struct SettingsView: View {
                     }
                 }
 
+                // MARK: - İstatistikler ve Depolama
                 Section(header: Text("İstatistikler ve Depolama")) {
                     LabeledRow(label: "Toplam Şarkı", value: "\(library.songs.count)")
                     LabeledRow(label: "Toplam Dinleme", value: "\(library.totalPlayCount)")
@@ -124,7 +251,7 @@ struct SettingsView: View {
                     }
                     LabeledRow(label: "Toplam Süre", value: Formatters.longDuration(library.totalDuration))
                     LabeledRow(label: "Müzik Dosyaları", value: Formatters.bytes(musicSize))
-                    LabeledRow(label: "Kapak ve Söz Önbelleği", value: Formatters.bytes(cacheSize))
+                    LabeledRow(label: "Kapak, Söz ve RMS Önbelleği", value: Formatters.bytes(cacheSize))
 
                     Button {
                         library.scanDocuments(silent: false)
@@ -136,6 +263,7 @@ struct SettingsView: View {
                     Button {
                         LyricsService.clearCache()
                         ArtworkCache.shared.clearMemory()
+                        LoudnessAnalyzer.shared.clearCache()
                         FileLocations.cleanTempDirectory()
                         refreshSizes()
                         library.showToast("Önbellek temizlendi")
@@ -150,9 +278,11 @@ struct SettingsView: View {
                     }
                 }
 
+                // MARK: - Hakkında
                 Section(header: Text("Hakkında")) {
                     LabeledRow(label: "Uygulama", value: "VICA")
-                    LabeledRow(label: "Sürüm", value: "1.1.0")
+                    LabeledRow(label: "Sürüm", value: "1.3.0")
+                    LabeledRow(label: "Ses Motoru", value: "Sinema DSP + HRTFHQ 8D + Dual-Deck")
                     LabeledRow(label: "Uyumluluk", value: "iOS 15.0+ (15.8.8 Optimize)")
                 }
             }
@@ -162,7 +292,10 @@ struct SettingsView: View {
                 EqualizerView().environmentObject(player).themed()
             }
             .sheet(isPresented: $showEffects) {
-                SoundEffectsSheet().environmentObject(player).themed()
+                SoundEffectsSheet()
+                    .environmentObject(player)
+                    .environmentObject(ui)
+                    .themed()
             }
             .confirmationDialog("Dinleme sayıları ve son çalınanlar sıfırlansın mı?",
                                 isPresented: $showResetConfirm, titleVisibility: .visible) {
@@ -176,10 +309,56 @@ struct SettingsView: View {
         .navigationViewStyle(.stack)
     }
 
+    private var playbackSectionFooter: String {
+        if player.crossfadeSeconds >= 1 {
+            return "Crossfade şarkılar arasında \(Int(player.crossfadeSeconds)) saniyelik eş-güçlü kosinüs geçişi yapar. A-B döngüsü aktifken devreye girmez."
+        }
+        return player.gaplessPlaybackEnabled
+            ? "Aralıksız Çalma açık: sıradaki parça bitişten önce ikinci deck'e hazırlanır ve sıfır boşlukla başlar."
+            : "Çalma sırası bittiğinde Otomatik Çalma benzer şarkılarla devam eder."
+    }
+
+    private var normalizationSectionFooter: String {
+        if player.normalizationEnabled {
+            return "\(player.normalizationLevel.subtitle)."
+        }
+        return "Normalleştirme tüm şarkıları aynı ses yüksekliğinde dengeler ve PeakLimiter ile patlamaları önler."
+    }
+
+    private var eqSummaryText: String {
+        if player.eqEnabled {
+            return player.eqPreset
+        }
+        if !player.customEQPresets.isEmpty {
+            return "Kapalı (\(player.customEQPresets.count) özel)"
+        }
+        return "Kapalı"
+    }
+
+    private var spatialSummaryText: String {
+        if player.cinemaModeEnabled {
+            return player.nightCinemaEnabled ? "Gece Sineması" : "Sinema %\(Int(player.cinemaDepth))"
+        }
+        if player.isEightDEffectivelyActive {
+            return "8D • \(player.eightDDistance.shortLabel) %\(Int(player.eightDDepth))"
+        }
+        if player.monoAudioEnabled {
+            return "Mono Aktif"
+        }
+        if player.reverbEnabled {
+            return player.reverbStyle.name
+        }
+        return "Kapalı"
+    }
+
     private func refreshSizes() {
         Task.detached(priority: .utility) {
             let m = FileLocations.directorySize(FileLocations.documents)
-            let c = FileLocations.directorySize(FileLocations.artwork) + FileLocations.directorySize(FileLocations.lyrics)
+            let loudnessFile = FileLocations.appSupport.appendingPathComponent("loudness_cache.json")
+            let loudnessBytes = ((try? FileManager.default.attributesOfItem(atPath: loudnessFile.path))?[.size] as? NSNumber)?.int64Value ?? 0
+            let c = FileLocations.directorySize(FileLocations.artwork)
+                + FileLocations.directorySize(FileLocations.lyrics)
+                + loudnessBytes
             await MainActor.run {
                 musicSize = m
                 cacheSize = c

@@ -42,7 +42,22 @@ struct ContentView: View {
                 .environmentObject(ui)
                 .themed()
         }
-        .modifier(GlobalSheets(enabled: !ui.showPlayer))
+        .sheet(isPresented: $ui.showVideoPicker) {
+            CinemaVideoDocumentPicker { pickedURL in
+                ui.showVideoPicker = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    ui.activeCinemaVideo = UIState.CinemaVideoItem(url: pickedURL)
+                }
+            }
+        }
+        .fullScreenCover(item: $ui.activeCinemaVideo) { item in
+            CinemaVideoPlayerView(videoURL: item.url)
+                .environmentObject(player)
+                .environmentObject(library)
+                .environmentObject(ui)
+                .themed()
+        }
+        .modifier(GlobalSheets(enabled: !ui.showPlayer && ui.activeCinemaVideo == nil))
         .alert("Hata", isPresented: Binding(get: { player.errorMessage != nil }, set: { if !$0 { player.errorMessage = nil } })) {
             Button("Tamam", role: .cancel) { player.errorMessage = nil }
         } message: {
@@ -66,7 +81,7 @@ struct MiniPlayerInset: ViewModifier {
 
     func body(content: Content) -> some View {
         content.safeAreaInset(edge: .bottom, spacing: 0) {
-            if player.currentSong != nil {
+            if player.currentSong != nil && !player.isPlayingExternalVideo {
                 MiniPlayerView()
                     .padding(.horizontal, 8)
                     .padding(.bottom, 4)

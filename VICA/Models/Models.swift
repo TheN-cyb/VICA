@@ -30,7 +30,58 @@ enum AudioDownloadQuality: String, CaseIterable, Identifiable {
     }
 }
 
-enum EightDSpeed: String, CaseIterable, Identifiable {
+/// One-tap professional listening modes available from PlayerView, SoundEffectsSheet, and CinemaVideoPlayerView.
+enum ListeningProfile: String, CaseIterable, Identifiable, Codable {
+    case musicHiFi = "Müzik (Hi-Fi)"
+    case deep8D = "Derin 8D"
+    case cinema = "Sinema / Film"
+    case nightCinema = "Gece Sineması"
+    case gamingFPS = "Oyun (FPS)"
+    case podcastVoice = "Podcast / Söz"
+
+    var id: String { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .musicHiFi: return "Hi-Fi"
+        case .deep8D: return "Derin 8D"
+        case .cinema: return "Sinema"
+        case .nightCinema: return "Gece"
+        case .gamingFPS: return "Oyun FPS"
+        case .podcastVoice: return "Podcast"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .musicHiFi: return "hifispeaker.fill"
+        case .deep8D: return "headphones"
+        case .cinema: return "film.fill"
+        case .nightCinema: return "moon.stars.fill"
+        case .gamingFPS: return "gamecontroller.fill"
+        case .podcastVoice: return "mic.fill"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .musicHiFi:
+            return "Saf stereo, renklendirmesiz temiz Hi-Fi müzik sahnesi"
+        case .deep8D:
+            return "360° HRTFHQ + sabit geniş salon yankısı + 88 Hz merkez alt-bas çapası"
+        case .cinema:
+            return "Sahneye duyarlı dinamik salon derinliği + Diyalog Netliği + LFE Bas"
+        case .nightCinema:
+            return "Sinema Modu + Gece DRC (fısıltıları yükseltir, ani patlamaları yumuşatır)"
+        case .gamingFPS:
+            return "Sıfır yankı, 2–6 kHz ayak sesi/detay netliği ve keskin stereo yön ayrımı"
+        case .podcastVoice:
+            return "Öne çıkarılmış vokal netliği + aktif ses düzeyi normalleştirme"
+        }
+    }
+}
+
+enum EightDSpeed: String, CaseIterable, Identifiable, Codable {
     case slow = "Yavaş"
     case normal = "Normal"
     case fast = "Hızlı"
@@ -40,11 +91,233 @@ enum EightDSpeed: String, CaseIterable, Identifiable {
     /// Radians per second for full 360° rotation
     var angularSpeed: Double {
         switch self {
-        case .slow: return 0.55     // ~11.4s full cycle
-        case .normal: return 0.90   // ~7.0s full cycle
-        case .fast: return 1.45     // ~4.3s full cycle
+        case .slow: return 0.52     // ~12.1s full cycle
+        case .normal: return 0.88   // ~7.1s full cycle
+        case .fast: return 1.42     // ~4.4s full cycle
         }
     }
+}
+
+enum EightDDistance: String, CaseIterable, Identifiable, Codable {
+    case near = "Yakın (Stüdyo)"
+    case medium = "Orta (Konser)"
+    case far = "Uzak (Katedral)"
+
+    var id: String { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .near: return "Stüdyo"
+        case .medium: return "Konser"
+        case .far: return "Katedral"
+        }
+    }
+
+    /// 3D radius (meters) inside AVAudioEnvironmentNode
+    var orbitRadius: Float {
+        switch self {
+        case .near: return 1.25
+        case .medium: return 1.95
+        case .far: return 2.75
+        }
+    }
+
+    /// Base stationary hall wet return level before depth/rear modulation
+    var baseWetGain: Float {
+        switch self {
+        case .near: return 0.22
+        case .medium: return 0.35
+        case .far: return 0.48
+        }
+    }
+
+    /// Dynamic extra wet boost when sound passes behind the head (cos(phase) < 0)
+    var rearWetBoostFactor: Float {
+        switch self {
+        case .near: return 0.26
+        case .medium: return 0.36
+        case .far: return 0.45
+        }
+    }
+
+    /// Makeup factor for distance attenuation in HRTFHQ
+    var binauralMakeupGain: Float {
+        switch self {
+        case .near: return 1.48
+        case .medium: return 1.66
+        case .far: return 1.84
+        }
+    }
+}
+
+enum EightDOrbit: String, CaseIterable, Identifiable, Codable {
+    case horizontal360 = "Yatay 360°"
+    case figureEight = "Sekiz Çizme (∞)"
+    case risingSpiral = "Yükselen 3D Spiral"
+
+    var id: String { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .horizontal360: return "360°"
+        case .figureEight: return "Sonsuz ∞"
+        case .risingSpiral: return "3D Spiral"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .horizontal360: return "arrow.triangle.2.circlepath"
+        case .figureEight: return "infinity"
+        case .risingSpiral: return "tornado"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .horizontal360: return "Başın etrafında dengeli dairesel salon dönüşü"
+        case .figureEight: return "Ön ve arka omuzlar arasında sonsuzluk (∞) yörüngesi"
+        case .risingSpiral: return "Dönerken baş hizasının altına ve üstüne yükselen 3D sarmal"
+        }
+    }
+}
+
+enum NormalizationLevel: String, CaseIterable, Identifiable, Codable {
+    case quiet = "Sessiz"
+    case normal = "Normal"
+    case loud = "Yüksek"
+
+    var id: String { rawValue }
+
+    /// Target RMS loudness in dBFS
+    var targetDb: Float {
+        switch self {
+        case .quiet: return -19.0
+        case .normal: return -14.0
+        case .loud: return -11.0
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .quiet: return "Sessiz"
+        case .normal: return "Normal"
+        case .loud: return "Yüksek"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .quiet:
+            return "Hedef -19 dBFS • Gece ve sessiz ortamlar için yumuşak dinamik aralık"
+        case .normal:
+            return "Hedef -14 dBFS • Tüm şarkılarda standart dengeli ses düzeyi"
+        case .loud:
+            return "Hedef -11 dBFS • Gürültülü ortamlar için PeakLimiter korumalı güçlü ses"
+        }
+    }
+
+    /// Maximum positive boost allowed so noisy quiet recordings aren't over-amplified
+    var maxBoostDb: Float {
+        switch self {
+        case .quiet: return 4.5
+        case .normal: return 6.5
+        case .loud: return 8.5
+        }
+    }
+
+    /// Extra pre-gain applied inside PeakLimiter in Loud mode
+    var limiterPreGainDb: Float {
+        switch self {
+        case .quiet: return 0.0
+        case .normal: return 0.0
+        case .loud: return 1.5
+        }
+    }
+}
+
+enum AudioOutputProfile: String, CaseIterable, Identifiable, Codable {
+    case flat = "Doğal (Düz)"
+    case inEar = "Kulak İçi"
+    case overEar = "Kafa Üstü"
+    case phoneSpeaker = "Telefon Hoparlörü"
+
+    var id: String { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .flat: return "Doğal"
+        case .inEar: return "Kulak İçi"
+        case .overEar: return "Kafa Üstü"
+        case .phoneSpeaker: return "Hoparlör"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .flat: return "waveform"
+        case .inEar: return "airpodspro"
+        case .overEar: return "headphones"
+        case .phoneSpeaker: return "speaker.wave.2.fill"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .flat:
+            return "Ek çıkış eğrisi uygulanmaz, orijinal frekans dengesi korunur"
+        case .inEar:
+            return "Kulak içi rezonansı (3.4 kHz) yumuşatır, derin alt-bas ekler"
+        case .overEar:
+            return "Geniş sahne, temiz alt-orta gövde ve parlak tiz hava sağlar"
+        case .phoneSpeaker:
+            return "Küçük hoparlör patlamasını önler, vokal ve üst-bas netliğini artırır"
+        }
+    }
+
+    var lowShelfGainDb: Float {
+        switch self {
+        case .flat: return 0.0
+        case .inEar: return 1.8
+        case .overEar: return 1.4
+        case .phoneSpeaker: return -2.6
+        }
+    }
+
+    var midFrequencyHz: Float {
+        switch self {
+        case .flat: return 400
+        case .inEar: return 3400
+        case .overEar: return 260
+        case .phoneSpeaker: return 185
+        }
+    }
+
+    var midGainDb: Float {
+        switch self {
+        case .flat: return 0.0
+        case .inEar: return -1.8
+        case .overEar: return -0.9
+        case .phoneSpeaker: return 2.5
+        }
+    }
+
+    var highShelfGainDb: Float {
+        switch self {
+        case .flat: return 0.0
+        case .inEar: return 1.2
+        case .overEar: return 2.0
+        case .phoneSpeaker: return 2.2
+        }
+    }
+}
+
+struct CustomEQPreset: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var name: String
+    var gains: [Float]
+    var preamp: Float = 0
+    var createdAt: Date = Date()
 }
 
 enum ReverbStyle: Int, CaseIterable, Identifiable {
