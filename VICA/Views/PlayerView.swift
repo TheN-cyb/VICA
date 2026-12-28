@@ -2,107 +2,280 @@ import SwiftUI
 import AVKit
 import MediaPlayer
 
+// MARK: - Isolated Progress Scrubber (Prevents 4 Hz Clock Ticks from Re-rendering PlayerView!)
+
+private struct PlayerProgressScrubberView: View {
+    let duration: Double
+    let rate: Float
+    let loopA: Double?
+    let loopB: Double?
+    let onSeek: (Double) -> Void
+
+    @ObservedObject private var clock = AudioPlayer.shared.clock
+    @State private var isSeeking = false
+    @State private var seekValue: Double = 0
+
+    var body: some View {
+        let safeDur = max(duration, 1)
+        let displayTime = min(max(0, isSeeking ? seekValue : clock.time), safeDur)
+
+        VStack(spacing: 3) {
+            Slider(
+                value: Binding(
+                    get: { displayTime },
+                    set: { newVal in
+                        seekValue = newVal
+                        isSeeking = true
+                    }
+                ),
+                in: 0...safeDur,
+                onEditingChanged: { editing in
+                    if !editing {
+                        onSeek(seekValue)
+                        isSeeking = false
+                    }
+                }
+            )
+            .tint(.white)
+
+            HStack {
+                Text(Formatters.time(displayTime))
+                Spacer()
+                if let a = loopA {
+                    Text(loopB.map { "A-B \(Formatters.time(a))–\(Formatters.time($0))" } ?? "A: \(Formatters.time(a))")
+                        .foregroundColor(.accentColor)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(Color.white.opacity(0.14)))
+                } else if rate != 1.0 {
+                    Text(String(format: "%.2gx", rate))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(Color.white.opacity(0.16)))
+                }
+                Spacer()
+                Text("-\(Formatters.time(max(0, safeDur - displayTime)))")
+            }
+            .font(.caption2.monospacedDigit().weight(.medium))
+            .foregroundColor(.white.opacity(0.68))
+        }
+    }
+}
+
+// MARK: - Full-Screen Editorial PlayerView (Zero Lag, Always-Visible Bottom Studio Dock)
+
 struct PlayerView: View {
     @EnvironmentObject var player: AudioPlayer
     @EnvironmentObject var library: LibraryStore
     @EnvironmentObject var ui: UIState
-    @ObservedObject private var clock = AudioPlayer.shared.clock
     @Environment(\.dismiss) private var dismiss
 
-    @State private var isSeeking = false
-    @State private var seekValue: Double = 0
     @State private var showQueue = false
     @State private var showEQ = false
     @State private var showLyrics = false
     @State private var showSleep = false
     @State private var showEffects = false
+    @State private var showRecap = false
+    @State private var showHeartBurst = false
+    @State private var dragDismissOffset: CGFloat = 0
     @State private var bgColor = Color(red: 0.14, green: 0.08, blue: 0.24)
 
     var body: some View {
         GeometryReader { geo in
-            let compact = geo.size.height < 690
-            let artSize = min(geo.size.width - 56, compact ? geo.size.height * 0.33 : 304)
+            let h = geo.size.height
+            let veryCompact = h < 630      // iPhone SE 1st gen (568pt)
+            let compact = h < 730          // iPhone 6s/7/8/SE2/SE3 (667pt)
+            let artSize = min(
+                geo.size.width - (compact ? 72 : 48),
+                veryCompact ? h * 0.26 : (compact ? h * 0.31 : min(325, h * 0.36))
+            )
 
             ZStack {
-                LinearGradient(colors: [bgColor.opacity(0.95), Color.black.opacity(0.96)],
-                               startPoint: .top, endPoint: .bottom)
-                    .ignoresSafeArea()
+                // Editorial multi-stop ambient canvas (GPU-light, zero real-time blur lag)
+                LinearGradient(
+                    stops: [
+                        .init(color: bgColor.opacity(0.92), location: 0.0),
+                        .init(color: bgColor.opacity(0.42), location: 0.46),
+                        .init(color: Color(red: 0.05, green: 0.05, blue: 0.07), location: 1.0)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottom
+                )
+                .ignoresSafeArea()
 
                 if let song = player.currentSong {
-                    VStack(spacing: compact ? 9 : 14) {
-                        // Top bar + output device badge
-                        HStack {
-                            Button { dismiss() } label: {
-                                Image(systemName: "chevron.down")
-                                    .font(.title3.weight(.semibold))
-                                    .foregroundColor(.white.opacity(0.85))
-                                    .frame(width: 40, height: 34)
-                            }
-                            Spacer()
-                            VStack(spacing: 3) {
-                                HStack(spacing: 5) {
-                                    Image(systemName: player.outputRouteIcon)
-                                        .font(.caption2)
-                                    Text(player.outputRouteName)
-                                        .font(.caption2.weight(.semibold))
+                    VStack(spacing: veryCompact ? 6 : (compact ? 9 : 13)) {
+                        // 1. Grab Handle + Header Bar (Swipe down here to close)
+                        VStack(spacing: 4) {
+                            Capsule()
+                                .fill(Color.white.opacity(0.28))
+                                .frame(width: 38, height: 4.5)
+                                .padding(.top, 6)
+
+                            HStack {
+                                Button {
+                                    dismiss()
+                                } label: {
+                                    Image(systemName: "chevron.down")
+                                        .font(.body.weight(.bold))
+                                        .foregroundColor(.white.opacity(0.9))
+                                        .frame(width: 42, height: 38)
+                                        .background(Circle().fill(Color.white.opacity(0.10)))
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                Spacer()
+
+                                VStack(spacing: 2) {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: player.outputRouteIcon)
+                                            .font(.caption2)
+                                        Text(player.outputRouteName)
+                                            .font(.caption2.weight(.semibold))
+                                            .lineLimit(1)
+                                    }
+                                    .foregroundColor(player.isHeadphonesConnected ? .accentColor : .white.opacity(0.78))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 3)
+                                    .background(Capsule().fill(Color.white.opacity(0.10)))
+
+                                    Text(song.album)
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundColor(.white.opacity(0.68))
                                         .lineLimit(1)
                                 }
-                                .foregroundColor(player.isHeadphonesConnected ? .accentColor : .white.opacity(0.7))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 3)
-                                .background(Capsule().fill(Color.white.opacity(0.10)))
 
-                                Text(song.album)
-                                    .font(.caption.weight(.medium))
-                                    .foregroundColor(.white.opacity(0.85))
-                                    .lineLimit(1)
-                            }
-                            Spacer()
-                            Menu {
-                                Button {
-                                    ui.requestVideoPicker()
+                                Spacer()
+
+                                Menu {
+                                    Button {
+                                        player.startSongRadio(seed: song)
+                                    } label: {
+                                        Label("Şarkı Radyosu Başlat", systemImage: "dot.radiowaves.left.and.right")
+                                    }
+                                    Button {
+                                        ui.requestVideoPicker()
+                                    } label: {
+                                        Label("Film / Video Aç (Sinema Modu)", systemImage: "film.fill")
+                                    }
+                                    Button {
+                                        showRecap = true
+                                    } label: {
+                                        Label("Aylık & Yıllık Ses Özeti", systemImage: "chart.bar.fill")
+                                    }
+                                    Divider()
+                                    SongMenuItems(song: song)
                                 } label: {
-                                    Label("Film / Video Aç (Sinema Modu)", systemImage: "film.fill")
+                                    Image(systemName: "ellipsis")
+                                        .font(.body.weight(.bold))
+                                        .foregroundColor(.white.opacity(0.9))
+                                        .frame(width: 42, height: 38)
+                                        .background(Circle().fill(Color.white.opacity(0.10)))
+                                        .contentShape(Rectangle())
                                 }
-                                Divider()
-                                SongMenuItems(song: song)
-                            } label: {
-                                Image(systemName: "ellipsis.circle.fill")
-                                    .font(.title3)
-                                    .foregroundColor(.white.opacity(0.85))
-                                    .frame(width: 40, height: 34)
                             }
                         }
-                        .padding(.top, 6)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 18)
+                                .onChanged { val in
+                                    if val.translation.height > 0 {
+                                        dragDismissOffset = val.translation.height * 0.45
+                                    }
+                                }
+                                .onEnded { val in
+                                    if val.translation.height > 75 {
+                                        dismiss()
+                                    } else {
+                                        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                                            dragDismissOffset = 0
+                                        }
+                                    }
+                                }
+                        )
 
-                        Spacer(minLength: 2)
+                        Spacer(minLength: 0)
 
-                        // Artwork
-                        ArtworkView(fileName: song.artworkFile, size: max(156, artSize), cornerRadius: 18, seed: song.title)
-                            .scaleEffect(player.isPlaying ? 1.0 : 0.92)
-                            .shadow(color: .black.opacity(0.5), radius: 20, y: 10)
-                            .animation(.spring(response: 0.45, dampingFraction: 0.72), value: player.isPlaying)
+                        // 2. Interactive Album Artwork (Swipe Left/Right = Next/Prev, Double-Tap = Like!)
+                        ZStack {
+                            ArtworkView(fileName: song.artworkFile, size: max(136, artSize), cornerRadius: 20, seed: song.title)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                        .stroke(Color.white.opacity(0.14), lineWidth: 1)
+                                )
+                                .scaleEffect(player.isPlaying ? 1.0 : 0.93)
+                                .shadow(color: .black.opacity(0.52), radius: 22, y: 12)
+                                .animation(.spring(response: 0.42, dampingFraction: 0.76), value: player.isPlaying)
 
-                        // One-Tap Listening Modes + Active DSP Engine Badges
+                            if showHeartBurst {
+                                Image(systemName: "heart.fill")
+                                    .font(.system(size: 64))
+                                    .foregroundColor(.accentColor)
+                                    .shadow(color: .black.opacity(0.45), radius: 10)
+                                    .transition(.scale.combined(with: .opacity))
+                            }
+                        }
+                        .onTapGesture(count: 2) {
+                            if !song.isFavorite {
+                                library.toggleFavorite(song.id)
+                            }
+                            Haptics.success()
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.65)) {
+                                showHeartBurst = true
+                            }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
+                                withAnimation(.easeOut(duration: 0.22)) {
+                                    showHeartBurst = false
+                                }
+                            }
+                        }
+                        .gesture(
+                            DragGesture(minimumDistance: 36)
+                                .onEnded { value in
+                                    if abs(value.translation.width) > abs(value.translation.height) {
+                                        if value.translation.width < -48 {
+                                            Haptics.light()
+                                            player.next()
+                                        } else if value.translation.width > 48 {
+                                            Haptics.light()
+                                            player.previous()
+                                        }
+                                    } else if value.translation.height > 90 {
+                                        dismiss()
+                                    }
+                                }
+                        )
+
+                        Spacer(minLength: 0)
+
+                        // 3. One-Tap Listening Mode Strip
                         ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
+                            HStack(spacing: 7) {
                                 ForEach(ListeningProfile.allCases) { profile in
                                     let isSelected = player.activeListeningProfile == profile
                                     Button {
                                         player.applyListeningProfile(profile)
                                     } label: {
-                                        Label(profile.shortLabel, systemImage: profile.icon)
-                                            .font(.caption2.weight(.bold))
-                                            .foregroundColor(.white)
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 5)
-                                            .background(
-                                                Capsule().fill(
-                                                    isSelected
-                                                        ? Color.accentColor.opacity(0.92)
-                                                        : Color.white.opacity(0.13)
-                                                )
+                                        HStack(spacing: 5) {
+                                            Image(systemName: profile.icon)
+                                                .font(.caption2.weight(.bold))
+                                            Text(profile.shortLabel)
+                                                .font(.caption2.weight(.bold))
+                                        }
+                                        .foregroundColor(.white)
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            Capsule().fill(
+                                                isSelected
+                                                    ? Color.accentColor
+                                                    : Color.white.opacity(0.11)
                                             )
+                                        )
+                                        .overlay(
+                                            Capsule().stroke(Color.white.opacity(isSelected ? 0.28 : 0.08), lineWidth: 0.8)
+                                        )
                                     }
                                     .buttonStyle(.plain)
                                 }
@@ -110,153 +283,231 @@ struct PlayerView: View {
                                 Button {
                                     ui.requestVideoPicker()
                                 } label: {
-                                    Label("Film Aç", systemImage: "play.tv.fill")
-                                        .font(.caption2.weight(.bold))
-                                        .foregroundColor(.white)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(Capsule().fill(Color.orange.opacity(0.82)))
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "film.fill")
+                                            .font(.caption2.weight(.bold))
+                                        Text("Film Aç")
+                                            .font(.caption2.weight(.bold))
+                                    }
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 6)
+                                    .background(Capsule().fill(Color.orange.opacity(0.85)))
                                 }
                                 .buttonStyle(.plain)
-
-                                if player.monoAudioEnabled {
-                                    effectChip("Mono", icon: "speaker.fill") { showEffects = true }
-                                }
-                                if player.crossfadeSeconds >= 1 {
-                                    effectChip(player.isCrossfading ? "Geçiş…" : "Crossfade \(Int(player.crossfadeSeconds))sn",
-                                               icon: "arrow.left.arrow.right") { showEffects = true }
-                                }
-                                if player.normalizationEnabled {
-                                    effectChip("Norm • \(player.normalizationLevel.shortLabel)", icon: "speaker.wave.3.fill") {
-                                        showEffects = true
-                                    }
-                                }
-                                if player.eqEnabled || player.bassBoost > 0.5 || player.clarityBoost > 0.5 || player.outputProfile != .flat {
-                                    effectChip(eqBadgeTitle, icon: "slider.vertical.3") { showEQ = true }
-                                }
-                                if player.loopA != nil {
-                                    effectChip(player.loopB != nil ? "A-B" : "A…", icon: "repeat") { showEffects = true }
-                                }
                             }
                             .padding(.horizontal, 2)
                         }
 
-                        Spacer(minLength: 2)
-
-                        // Title + Favorite
-                        HStack(alignment: .center, spacing: 12) {
-                            VStack(alignment: .leading, spacing: 3) {
+                        // 4. Song Title, Artist, Radio & Favorite
+                        HStack(alignment: .center, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
                                 Text(song.title)
                                     .font(compact ? .headline : .title3.bold())
                                     .foregroundColor(.white)
                                     .lineLimit(1)
-                                Text(song.artist)
-                                    .font(.subheadline)
-                                    .foregroundColor(.white.opacity(0.72))
-                                    .lineLimit(1)
+                                HStack(spacing: 6) {
+                                    Text(song.artist)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundColor(.white.opacity(0.72))
+                                        .lineLimit(1)
+                                    if player.crossfadeSeconds >= 1 {
+                                        Text("• \(Int(player.crossfadeSeconds))sn Geçiş")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundColor(.accentColor)
+                                    }
+                                }
                             }
                             Spacer()
-                            Button { library.toggleFavorite(song.id) } label: {
+
+                            Button {
+                                player.startSongRadio(seed: song)
+                            } label: {
+                                Image(systemName: "dot.radiowaves.left.and.right")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(.white.opacity(0.82))
+                                    .frame(width: 36, height: 36)
+                                    .background(Circle().fill(Color.white.opacity(0.10)))
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                library.toggleFavorite(song.id)
+                            } label: {
                                 Image(systemName: song.isFavorite ? "heart.fill" : "heart")
-                                    .font(.title2)
-                                    .foregroundColor(song.isFavorite ? .accentColor : .white.opacity(0.8))
+                                    .font(.title3.weight(.semibold))
+                                    .foregroundColor(song.isFavorite ? .accentColor : .white.opacity(0.85))
+                                    .frame(width: 38, height: 36)
+                                    .contentShape(Rectangle())
                             }
+                            .buttonStyle(.plain)
                         }
 
-                        // Progress bar
-                        VStack(spacing: 4) {
-                            let displayTime = isSeeking ? seekValue : clock.time
-                            Slider(value: Binding(get: { displayTime }, set: { newVal in
-                                seekValue = newVal
-                                isSeeking = true
-                            }), in: 0...max(player.duration, 1)) { editing in
-                                if !editing {
-                                    player.seek(to: seekValue)
-                                    isSeeking = false
-                                }
-                            }
-                            .tint(.white)
+                        // 5. Isolated 60 FPS Scrub Bar
+                        PlayerProgressScrubberView(
+                            duration: player.duration,
+                            rate: player.rate,
+                            loopA: player.loopA,
+                            loopB: player.loopB,
+                            onSeek: { player.seek(to: $0) }
+                        )
 
-                            HStack {
-                                Text(Formatters.time(displayTime))
-                                Spacer()
-                                if player.rate != 1.0 {
-                                    Text(String(format: "%.2gx", player.rate))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 1)
-                                        .background(Capsule().fill(Color.white.opacity(0.18)))
-                                }
-                                Spacer()
-                                Text("-\(Formatters.time(max(0, player.duration - displayTime)))")
-                            }
-                            .font(.caption2.monospacedDigit())
-                            .foregroundColor(.white.opacity(0.65))
-                        }
-
-                        // Transport controls
+                        // 6. Primary Transport Row
                         HStack(spacing: 0) {
                             Button { player.toggleShuffle() } label: {
                                 Image(systemName: "shuffle")
                                     .font(.body.weight(.semibold))
-                                    .foregroundColor(player.shuffleEnabled ? .accentColor : .white.opacity(0.6))
-                                    .frame(width: 42, height: 42)
+                                    .foregroundColor(player.shuffleEnabled ? .accentColor : .white.opacity(0.65))
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
                             }
+                            .buttonStyle(.plain)
+
                             Spacer()
+
                             Button { player.previous() } label: {
                                 Image(systemName: "backward.fill")
                                     .font(compact ? .title2 : .title)
                                     .foregroundColor(.white)
-                                    .frame(width: 48, height: 48)
+                                    .frame(width: 52, height: 48)
+                                    .contentShape(Rectangle())
                             }
+                            .buttonStyle(.plain)
+
                             Spacer()
+
                             Button { player.togglePlayPause() } label: {
                                 Image(systemName: player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                                    .font(.system(size: compact ? 58 : 66))
+                                    .font(.system(size: veryCompact ? 52 : (compact ? 58 : 66)))
                                     .foregroundColor(.white)
+                                    .shadow(color: Color.accentColor.opacity(0.28), radius: 12, y: 4)
                             }
+                            .buttonStyle(.plain)
+
                             Spacer()
+
                             Button { player.next() } label: {
                                 Image(systemName: "forward.fill")
                                     .font(compact ? .title2 : .title)
                                     .foregroundColor(.white)
-                                    .frame(width: 48, height: 48)
+                                    .frame(width: 52, height: 48)
+                                    .contentShape(Rectangle())
                             }
+                            .buttonStyle(.plain)
+
                             Spacer()
+
                             Button { player.cycleRepeat() } label: {
                                 Image(systemName: player.repeatMode.icon)
                                     .font(.body.weight(.semibold))
-                                    .foregroundColor(player.repeatMode == .off ? .white.opacity(0.6) : .accentColor)
-                                    .frame(width: 42, height: 42)
+                                    .foregroundColor(player.repeatMode == .off ? .white.opacity(0.65) : .accentColor)
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        // 7. Up Next Peek Pill (On standard/large screens) + Hardware Volume
+                        if !veryCompact, let nextSong = player.nextSongPreview, nextSong.id != song.id {
+                            Button {
+                                showQueue = true
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Text("SIRADA")
+                                        .font(.system(size: 9, weight: .heavy))
+                                        .foregroundColor(.accentColor)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule().fill(Color.accentColor.opacity(0.18)))
+                                    Text("\(nextSong.title) • \(nextSong.artist)")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundColor(.white.opacity(0.82))
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Image(systemName: "chevron.up")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundColor(.white.opacity(0.5))
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Color.white.opacity(0.08)))
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if !veryCompact {
+                            HStack(spacing: 10) {
+                                Image(systemName: "speaker.fill")
+                                    .font(.caption2)
+                                    .foregroundColor(.white.opacity(0.5))
+                                VolumeSlider()
+                                    .frame(height: 20)
+                                AirPlayButton()
+                                    .frame(width: 28, height: 24)
                             }
                         }
 
-                        // Volume slider
-                        VolumeSlider()
-                            .frame(height: 24)
-                            .padding(.horizontal, 4)
+                        // 8. PINNED ALWAYS-VISIBLE BOTTOM STUDIO DOCK (Sözler, EQ, 8D/Sinema, Uyku, Sıra)
+                        HStack(spacing: 6) {
+                            StudioDockButton(
+                                title: "Sözler",
+                                icon: "quote.bubble.fill",
+                                active: false
+                            ) {
+                                Haptics.light()
+                                showLyrics = true
+                            }
 
-                        // Bottom tools
-                        HStack {
-                            PlayerToolButton(icon: "quote.bubble", active: false) { showLyrics = true }
-                            Spacer()
-                            PlayerToolButton(icon: "slider.vertical.3",
-                                             active: player.eqEnabled || player.bassBoost > 0.5 || player.clarityBoost > 0.5 || player.outputProfile != .flat) {
+                            StudioDockButton(
+                                title: "EQ",
+                                icon: "slider.vertical.3",
+                                active: player.eqEnabled || player.bassBoost > 0.5 || player.clarityBoost > 0.5 || player.outputProfile != .flat
+                            ) {
+                                Haptics.light()
                                 showEQ = true
                             }
-                            Spacer()
-                            PlayerToolButton(icon: "waveform.circle", active: player.hasActiveEffects) { showEffects = true }
-                            Spacer()
-                            PlayerToolButton(icon: "film", active: player.cinemaModeEnabled) { ui.requestVideoPicker() }
-                            Spacer()
-                            PlayerToolButton(icon: "moon.zzz", active: player.sleepTimerEnd != nil || player.sleepAtEndOfTrack) { showSleep = true }
-                            Spacer()
-                            AirPlayButton().frame(width: 34, height: 34)
-                            Spacer()
-                            PlayerToolButton(icon: "list.bullet", active: false) { showQueue = true }
+
+                            StudioDockButton(
+                                title: player.cinemaModeEnabled ? "Sinema" : "8D & Ses",
+                                icon: player.cinemaModeEnabled ? "film.fill" : "headphones",
+                                active: player.hasActiveEffects
+                            ) {
+                                Haptics.light()
+                                showEffects = true
+                            }
+
+                            StudioDockButton(
+                                title: "Uyku",
+                                icon: "moon.zzz.fill",
+                                active: player.sleepTimerEnd != nil || player.sleepAtEndOfTrack
+                            ) {
+                                Haptics.light()
+                                showSleep = true
+                            }
+
+                            StudioDockButton(
+                                title: "Sıra",
+                                icon: "list.bullet",
+                                active: !player.upNext.isEmpty
+                            ) {
+                                Haptics.light()
+                                showQueue = true
+                            }
                         }
+                        .padding(6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .fill(Color.white.opacity(0.09))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                        .stroke(Color.white.opacity(0.12), lineWidth: 1)
+                                )
+                        )
                         .padding(.bottom, compact ? 4 : 8)
                     }
-                    .padding(.horizontal, 22)
+                    .padding(.horizontal, 20)
+                    .offset(y: dragDismissOffset)
                     .onAppear { updateColor(for: song) }
                     .onChange(of: song.id) { _ in updateColor(for: song) }
                 }
@@ -278,56 +529,54 @@ struct PlayerView: View {
                 .environmentObject(ui)
                 .themed()
         }
-    }
-
-    private var eqBadgeTitle: String {
-        if player.eqEnabled {
-            return "EQ • \(player.eqPreset)"
+        .sheet(isPresented: $showRecap) {
+            RecapView()
+                .environmentObject(library)
+                .environmentObject(player)
+                .themed()
         }
-        if player.outputProfile != .flat {
-            return player.outputProfile.shortLabel
-        }
-        return "Bas/Netlik"
-    }
-
-    private func effectChip(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Label(title, systemImage: icon)
-                .font(.caption2.weight(.bold))
-                .foregroundColor(.white)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(Capsule().fill(Color.white.opacity(0.20)))
-        }
-        .buttonStyle(.plain)
     }
 
     private func updateColor(for song: Song) {
         if let image = ArtworkCache.shared.image(for: song.artworkFile),
            let avg = image.averageColor {
-            withAnimation(.easeInOut(duration: 0.45)) {
+            withAnimation(.easeInOut(duration: 0.4)) {
                 bgColor = Color(avg)
             }
         } else {
-            withAnimation(.easeInOut(duration: 0.45)) {
+            withAnimation(.easeInOut(duration: 0.4)) {
                 bgColor = Color(red: 0.16, green: 0.08, blue: 0.28)
             }
         }
     }
 }
 
-private struct PlayerToolButton: View {
+/// High-contrast, large-touch-target dock button that never gets intercepted by scroll/sheet gestures.
+private struct StudioDockButton: View {
+    let title: String
     let icon: String
     let active: Bool
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: icon)
-                .font(.body.weight(.semibold))
-                .foregroundColor(active ? .accentColor : .white.opacity(0.75))
-                .frame(width: 32, height: 34)
+            VStack(spacing: 3) {
+                Image(systemName: icon)
+                    .font(.system(size: 15, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 10, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundColor(active ? .white : .white.opacity(0.78))
+            .frame(maxWidth: .infinity)
+            .frame(height: 44)
+            .background(
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .fill(active ? Color.accentColor.opacity(0.88) : Color.clear)
+            )
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
     }
 }
 
@@ -369,7 +618,13 @@ struct QueueSheetView: View {
                                 Text(current.artist).font(.caption).foregroundColor(.secondary).lineLimit(1)
                             }
                             Spacer()
-                            NowPlayingBars(animating: player.isPlaying)
+                            Button {
+                                player.startSongRadio(seed: current)
+                            } label: {
+                                Label("Radyo", systemImage: "dot.radiowaves.left.and.right")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
                         }
                     }
                 }
@@ -837,7 +1092,6 @@ struct SoundEffectsSheet: View {
     var body: some View {
         NavigationView {
             Form {
-                // MARK: - 1. Tek Dokunuşlu Profesyonel Dinleme Modları
                 Section(
                     header: Text("Hızlı Dinleme Modları"),
                     footer: Text(player.activeListeningProfile.subtitle)
@@ -892,10 +1146,9 @@ struct SoundEffectsSheet: View {
                     }
                 }
 
-                // MARK: - 2. Sahneye Duyarlı Sinema / Film Modu
                 Section(
                     header: Text("Sinema / Film Modu (Sahneye Duyarlı DSP)"),
-                    footer: Text("Diyalog anlarında yankıyı otomatik kısarak konuşmaları netleştirir; aksiyon ve müzik yükselişlerinde 2.2 kHz koyu sinema salonu derinliğini ve LFE alt-bası dinamik açar.")
+                    footer: Text("Diyalog anlarında yankıyı otomatik kısarak konuşmaları netleştirir; aksiyon ve müzik yükselişlerinde koyu sinema salonu derinliğini ve LFE alt-bası dinamik açar.")
                 ) {
                     Toggle(isOn: $player.cinemaModeEnabled) {
                         Label("Sinema Modu", systemImage: "film.fill")
@@ -950,7 +1203,6 @@ struct SoundEffectsSheet: View {
                     }
                 }
 
-                // MARK: - 3. Gerçek Derin 8D / 3D Binaural Ses
                 Section(
                     header: Text("Gerçek Derin 8D / 3D Binaural Ses"),
                     footer: Text(eightDFooterText)
@@ -997,7 +1249,6 @@ struct SoundEffectsSheet: View {
                     }
                 }
 
-                // MARK: - 4. Sabit Oda Yankısı / Reverb
                 Section(
                     header: Text("Sabit Oda Yankısı / Reverb"),
                     footer: Text(reverbFooterText)
@@ -1024,7 +1275,6 @@ struct SoundEffectsSheet: View {
                     )
                 }
 
-                // MARK: - 5. Hız ve Ton
                 Section(header: Text("Hız ve Ton (Slowed+Reverb / Nightcore)")) {
                     SmoothLabeledSliderRow(
                         title: "Çalma Hızı",
@@ -1063,7 +1313,6 @@ struct SoundEffectsSheet: View {
                     .font(.caption)
                 }
 
-                // MARK: - 6. Geçiş ve Ses Düzeyi
                 Section(header: Text("Geçiş ve Ses Düzeyi (Hızlı Erişim)")) {
                     SmoothLabeledSliderRow(
                         title: "Crossfade (Çapraz Geçiş)",
@@ -1087,7 +1336,6 @@ struct SoundEffectsSheet: View {
                     }
                 }
 
-                // MARK: - 7. Kulaklık Sol / Sağ Denge & A-B Tekrar
                 Section(
                     header: Text("Kulaklık Sol / Sağ Denge"),
                     footer: Text(balanceFooterText)
@@ -1149,23 +1397,23 @@ struct SoundEffectsSheet: View {
 
     private var reverbFooterText: String {
         if player.cinemaModeEnabled {
-            return "Sinema Modu açıkken 2.2 kHz koyu salon yankısı sahneye göre otomatik yönetilir."
+            return "Sinema Modu açıkken koyu salon yankısı sahneye göre otomatik yönetilir."
         }
         if player.isEightDEffectivelyActive && !player.reverbEnabled {
-            return "8D açıkken sabit geniş salon yankısı (\(player.eightDDistance.shortLabel)) sahneyi panner'dan bağımsız sarar."
+            return "8D açıkken sıcak filtrelenmiş sabit geniş salon yankısı (\(player.eightDDistance.shortLabel)) sahneyi tiz parazit olmadan sarar."
         }
-        return "Şarkıya sabit akustik salon derinliği ekler."
+        return "Şarkıya sıcak akustik salon derinliği ekler."
     }
 
     private var eightDFooterText: String {
         if player.eightDEnabled {
             let prefix = player.isHeadphonesConnected
-                ? "HRTFHQ 3D + Alt-Bas Çapası (<88 Hz merkezde) aktif."
+                ? "HRTFHQ 3D + Alt-Bas Çapası (<88 Hz merkezde) + sıcak salon derinliği aktif."
                 : "En gerçekçi binaural derinlik için kulaklık takmanı öneririz."
             return "\(prefix) \(player.eightDOrbit.subtitle)."
         }
         return player.isHeadphonesConnected
-            ? "Kulaklık bağlı — kafa arkası filtreleme, merkez alt-bas çapası ve sabit salon derinliğiyle gerçek 3D sahne oluşturur."
+            ? "Kulaklık bağlı — kafa arkası filtreleme, merkez alt-bas çapası ve sıcak salon derinliğiyle gerçek 3D sahne oluşturur."
             : "En iyi 8D binaural deneyimi için kulaklık takmanı öneririz."
     }
 

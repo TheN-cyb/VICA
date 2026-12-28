@@ -15,17 +15,21 @@ final class LibraryStore: ObservableObject {
 
     @Published private(set) var songs: [Song] = []
     @Published private(set) var playlists: [Playlist] = []
+    @Published private(set) var listeningEvents: [ListeningEvent] = []
     @Published var isBusy = false
     @Published var toast: String?
 
     private let songsURL = FileLocations.appSupport.appendingPathComponent("library.json")
     private let playlistsURL = FileLocations.appSupport.appendingPathComponent("playlists.json")
+    private let historyURL = FileLocations.appSupport.appendingPathComponent("listening_history.json")
     private var saveWorkItem: DispatchWorkItem?
+    private var historySaveWorkItem: DispatchWorkItem?
     private var isScanning = false
     private var lastScanDate: Date = .distantPast
 
     private init() {
         load()
+        bootstrapHistoryFromExistingCountsIfNeeded()
     }
 
     // MARK: - Persistence
@@ -39,6 +43,10 @@ final class LibraryStore: ObservableObject {
         if let data = try? Data(contentsOf: playlistsURL),
            let decoded = try? decoder.decode([Playlist].self, from: data) {
             playlists = decoded
+        }
+        if let data = try? Data(contentsOf: historyURL),
+           let decoded = try? decoder.decode([ListeningEvent].self, from: data) {
+            listeningEvents = decoded
         }
     }
 
@@ -372,8 +380,145 @@ final class LibraryStore: ObservableObject {
     func markPlayed(_ id: UUID) {
         guard let i = songs.firstIndex(where: { $0.id == id }) else { return }
         songs[i].playCount += 1
-        songs[i].lastPlayed = Date()
+        let now = Date()
+        songs[i].lastPlayed = now
         save()
+
+        let s = songs[i]
+        let event = ListeningEvent(
+            songID: s.id,
+            title: s.title,
+            artist: s.artist,
+            album: s.album,
+            timestamp: now,
+            seconds: 0,
+            isPlayTrigger: true
+        )
+        listeningEvents.append(event)
+        trimAndSaveHistory()
+    }
+
+    /// Accumulates real elapsed listening seconds into the latest session event (keeps JSON compact & fast).
+    func recordListeningTime(song: Song, seconds: Double) {
+        guard seconds > 0.5, seconds.isFinite else { return }
+        let now = Date()
+        if let lastIdx = listeningEvents.indices.last,
+           listeningEvents[lastIdx].songID == song.id,
+           now.timeIntervalSince(listeningEvents[lastIdx].timestamp) < 900 {
+            listeningEvents[lastIdx].seconds += seconds
+        } else {
+            let event = ListeningEvent(
+                songID: song.id,
+                title: song.title,
+                artist: song.artist,
+                album: song.album,
+                timestamp: now,
+                seconds: seconds,
+                isPlayTrigger: false
+            )
+            listeningEvents.append(event)
+        }
+        trimAndSaveHistory()
+    }
+
+    private func bootstrapHistoryFromExistingCountsIfNeeded() {
+        guard listeningEvents.isEmpty else { return }
+        let playedSongs = songs.filter { $0.playCount > 0 }
+        guard !playedSongs.isEmpty else { return }
+        var seeded: [ListeningEvent] = []
+        for s in playedSongs {
+            let baseDate = s.lastPlayed ?? s.addedAt
+            let count = min(s.playCount, 40)
+            let estTotalSec = max(30, s.duration > 0 ? s.duration : 195) * Double(s.playCount)
+            let perEventSec = estTotalSec / Double(max(1, count))
+            for k in 0..<count {
+                let offset = TimeInterval(-k * 3600 * 6)
+                seeded.append(
+                    ListeningEvent(
+                        songID: s.id,
+                        title: s.title,
+                        artist: s.artist,
+                        album: s.album,
+                        timestamp: baseDate.addingTimeInterval(offset),
+                        seconds: perEventSec,
+                        isPlayTrigger: true
+                    )
+                )
+            }
+        }
+        listeningEvents = seeded.sorted { $0.timestamp < $1.timestamp }
+        trimAndSaveHistory()
+    }
+
+    private func trimAndSaveHistory() {
+        if listeningEvents.count > 6000 {
+            listeningEvents.removeFirst(listeningEvents.count - 6000)
+        }
+        historySaveWorkItem?.cancel()
+        let snapshot = listeningEvents
+        let url = historyURL
+        let work = DispatchWorkItem {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
+        historySaveWorkItem = work
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0, execute: work)
+    }
+
+    /// Generates dynamic 25-track Spotify-style Smart Mixes from the user's local library.
+    func smartMix(_ kind: SmartMixKind) -> [Song] {
+        guard !songs.isEmpty else { return [] }
+        switch kind {
+        case .dailyMix:
+            let favs = songs.filter { $0.isFavorite }
+            let top = songs.sorted { $0.playCount > $1.playCount }.prefix(20)
+            let recent = songs.sorted { $0.addedAt > $1.addedAt }.prefix(12)
+            var seen = Set<UUID>()
+            var combined: [Song] = []
+            for s in (favs + Array(top) + Array(recent)).shuffled() {
+                if seen.insert(s.id).inserted { combined.append(s) }
+                if combined.count >= 25 { break }
+            }
+            if combined.count < min(15, songs.count) {
+                for s in songs.shuffled() where seen.insert(s.id).inserted {
+                    combined.append(s)
+                    if combined.count >= 25 { break }
+                }
+            }
+            return combined
+
+        case .rediscover:
+            let cutoff = Date().addingTimeInterval(-86400 * 5)
+            let neglected = songs.sorted { lhs, rhs in
+                let lOld = (lhs.lastPlayed ?? .distantPast) < cutoff
+                let rOld = (rhs.lastPlayed ?? .distantPast) < cutoff
+                if lOld != rOld { return lOld }
+                if lhs.playCount != rhs.playCount { return lhs.playCount < rhs.playCount }
+                return lhs.addedAt < rhs.addedAt
+            }
+            return Array(neglected.prefix(25))
+
+        case .chillFlow:
+            let calm = songs.sorted { lhs, rhs in
+                let lScore = (lhs.duration >= 190 ? 2 : 0) + (lhs.isFavorite ? 1 : 0)
+                let rScore = (rhs.duration >= 190 ? 2 : 0) + (rhs.isFavorite ? 1 : 0)
+                if lScore != rScore { return lScore > rScore }
+                return lhs.duration > rhs.duration
+            }
+            return Array(calm.prefix(25))
+
+        case .energyBoost:
+            let energetic = songs.sorted { lhs, rhs in
+                let lFast = (lhs.duration >= 120 && lhs.duration <= 235) ? 15 : 0
+                let rFast = (rhs.duration >= 120 && rhs.duration <= 235) ? 15 : 0
+                let lPts = lFast + min(lhs.playCount * 3, 24) + (lhs.isFavorite ? 12 : 0)
+                let rPts = rFast + min(rhs.playCount * 3, 24) + (rhs.isFavorite ? 12 : 0)
+                if lPts != rPts { return lPts > rPts }
+                return lhs.addedAt > rhs.addedAt
+            }
+            return Array(energetic.prefix(25))
+        }
     }
 
     func setArtwork(_ data: Data, for id: UUID) {
@@ -411,6 +556,8 @@ final class LibraryStore: ObservableObject {
             songs[i].playCount = 0
             songs[i].lastPlayed = nil
         }
+        listeningEvents.removeAll()
+        try? FileManager.default.removeItem(at: historyURL)
         save()
     }
 

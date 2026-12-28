@@ -152,6 +152,7 @@ struct SongMenuItems: View {
 
     var body: some View {
         Button { player.play(songs: [song]) } label: { Label("Çal", systemImage: "play.fill") }
+        Button { player.startSongRadio(seed: song) } label: { Label("Şarkı Radyosu Başlat", systemImage: "dot.radiowaves.left.and.right") }
         Button { player.playNext(song) } label: { Label("Sıradaki Olarak Çal", systemImage: "text.insert") }
         Button { player.addToQueue([song]) } label: { Label("Sıraya Ekle", systemImage: "text.append") }
         Divider()

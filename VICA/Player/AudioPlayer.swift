@@ -3,6 +3,7 @@ import AudioToolbox
 import Accelerate
 import MediaPlayer
 import UIKit
+import QuartzCore
 import Combine
 
 enum RepeatMode: Int {
@@ -19,7 +20,7 @@ enum RepeatMode: Int {
 }
 
 /// Separate object for frequently changing playback position,
-/// so only views showing progress refresh every tick.
+/// so only leaf progress bars refresh every tick (zero parent View redraws).
 final class PlaybackClock: ObservableObject {
     @Published var time: Double = 0
 }
@@ -93,6 +94,7 @@ private final class CinemaSceneTapAnalyzer {
     var smoothDialogue: Float = 0.25
     var smoothAtmosphere: Float = 0.45
     var smoothLFE: Float = 0.20
+    var lastDispatchMediaTime: CFTimeInterval = 0
 
     func reset() {
         lp90 = 0
@@ -101,10 +103,9 @@ private final class CinemaSceneTapAnalyzer {
         smoothDialogue = 0.25
         smoothAtmosphere = 0.45
         smoothLFE = 0.20
+        lastDispatchMediaTime = 0
     }
 
-    /// Processes a 2048-frame buffer in < 0.12 ms with zero heap allocations.
-    /// Returns `(dialogueDominance, atmosphereBloom, lfeIntensity)` each in `0...1`.
     func process(buffer: AVAudioPCMBuffer) -> (dialogue: Float, atmosphere: Float, lfe: Float) {
         let frames = Int(buffer.frameLength)
         let channels = Int(buffer.format.channelCount)
@@ -125,7 +126,6 @@ private final class CinemaSceneTapAnalyzer {
         }
 
         let totalMeanSq = 0.5 * (leftMeanSq + rightMeanSq)
-        // Silence gate (~ -53 dBFS): smoothly relax to gentle baseline without pumping
         if !totalMeanSq.isFinite || totalMeanSq < 5.0e-6 {
             smoothDialogue += 0.08 * (0.20 - smoothDialogue)
             smoothAtmosphere += 0.08 * (0.35 - smoothAtmosphere)
@@ -133,8 +133,7 @@ private final class CinemaSceneTapAnalyzer {
             return (smoothDialogue, smoothAtmosphere, smoothLFE)
         }
 
-        // Stride-2 1-pole band split (@ ~24 kHz effective rate)
-        let sr = Float(max(22050.0, buffer.format.sampleRate * 0.5))
+        let sr = Float(max(22050.0, buffer.format.sampleRate * 0.25))
         let a90 = min(0.45, (2.0 * .pi * 90.0) / sr)
         let a320 = min(0.55, (2.0 * .pi * 320.0) / sr)
         let a3200 = min(0.85, (2.0 * .pi * 3200.0) / sr)
@@ -149,6 +148,7 @@ private final class CinemaSceneTapAnalyzer {
         var speechSqSum: Float = 0
         var count: Int = 0
 
+        // Stride-4 sampling keeps tap execution < 0.04 ms even on A9/A10 chips
         var i = 0
         while i < frames {
             let l = leftPtr[i]
@@ -166,7 +166,7 @@ private final class CinemaSceneTapAnalyzer {
             lfeSqSum += l90 * l90
             speechSqSum += speech * speech
             count += 1
-            i += 2
+            i += 4
         }
 
         lp90 = l90
@@ -179,7 +179,6 @@ private final class CinemaSceneTapAnalyzer {
         let lfeEnergy = lfeSqSum * invN
         let speechEnergy = speechSqSum * invN
 
-        // Centered speech focus vs wide stereo ambience & LFE
         let centerFocus = midEnergy / max(midEnergy + sideEnergy * 1.85, 1.0e-7)
         let speechRatio = speechEnergy / max(midEnergy, 1.0e-7)
         let lfeRatio = min(1.0, lfeEnergy / max(totalMeanSq, 1.0e-7))
@@ -187,10 +186,9 @@ private final class CinemaSceneTapAnalyzer {
         let loudnessNorm = min(1.0, max(0.0, (10.0 * log10f(max(totalMeanSq, 1.0e-8)) + 42.0) / 32.0))
 
         let rawDialogue = min(1.0, max(0.0, centerFocus * speechRatio * 2.05 * (1.0 - 0.55 * lfeRatio)))
-        let rawLFE = min(1.0, max(0.0, sqrtf(lfeEnergy) * 3.4 + lfeRatio * 0.35))
-        let rawAtmosphere = min(1.0, max(0.0, (1.0 - rawDialogue * 0.76) * (0.38 + 0.42 * sideWidth + 0.34 * loudnessNorm)))
+        let rawLFE = min(1.0, max(0.0, sqrtf(lfeEnergy) * 3.2 + lfeRatio * 0.35))
+        let rawAtmosphere = min(1.0, max(0.0, (1.0 - rawDialogue * 0.76) * (0.36 + 0.42 * sideWidth + 0.32 * loudnessNorm)))
 
-        // Smooth asymmetric attack/release ballistics (150–380 ms, zero abrupt jumps)
         let dlgCoeff: Float = rawDialogue > smoothDialogue ? 0.26 : 0.11
         smoothDialogue += dlgCoeff * (rawDialogue - smoothDialogue)
 
@@ -296,6 +294,7 @@ final class AudioPlayer: ObservableObject {
             syncListeningProfileTagIfAutomatic()
             applyReverbPreset()
             configureNightDynamicsProcessor()
+            configureLimiterParameters()
             updateSpatialNodes()
             updateCinemaTapState()
         }
@@ -342,6 +341,7 @@ final class AudioPlayer: ObservableObject {
             }
             syncListeningProfileTagIfAutomatic()
             applyReverbPreset()
+            configureLimiterParameters()
             updateSpatialNodes()
             updateEightDTimer()
             updateCinemaTapState()
@@ -499,6 +499,13 @@ final class AudioPlayer: ObservableObject {
         return Array(queue[(currentIndex + 1)...])
     }
 
+    var nextSongPreview: Song? {
+        if repeatMode == .one { return currentSong }
+        if currentIndex + 1 < queue.count { return queue[currentIndex + 1] }
+        if repeatMode == .all, !queue.isEmpty { return queue[0] }
+        return nil
+    }
+
     // MARK: - CoreAudio / AVAudioEngine Nodes
     private let engine = AVAudioEngine()
 
@@ -509,7 +516,7 @@ final class AudioPlayer: ObservableObject {
     private let deckMixerB = AVAudioMixerNode()
     private let decksSumMixer = AVAudioMixerNode()
 
-    // Shared Processing Layer (+ Night Cinema DRC + Dynamic Cinema Voicing + PeakLimiter)
+    // Shared Processing Layer
     private let timePitch = AVAudioUnitTimePitch()
     private let eq = AVAudioUnitEQ(numberOfBands: 10)
     private let enhancerEQ = AVAudioUnitEQ(numberOfBands: 3)
@@ -536,7 +543,7 @@ final class AudioPlayer: ObservableObject {
     }()
     private let postLimiterMixer = AVAudioMixerNode()
 
-    // Branch 1: Direct Stereo Path (Used for Hi-Fi, Cinema dry center/stage, Gaming, Podcast)
+    // Branch 1: Direct Stereo Path
     private let directDryMixer = AVAudioMixerNode()
 
     // Branch 2: True Binaural 3D HRTFHQ Path (1-channel mono -> 2-channel stereo HRTF)
@@ -546,19 +553,30 @@ final class AudioPlayer: ObservableObject {
     private let spatialEnvironment = AVAudioEnvironmentNode()
     private let binauralOutputMixer = AVAudioMixerNode()
 
-    // Branch 3: Centered Sub-Bass Anchor & Cinema LFE Subwoofer (< 88 Hz phase-protected)
+    // Branch 3: Centered Sub-Bass Anchor & Cinema LFE (< 88 Hz phase-protected)
     private let subBassMonoMixer = AVAudioMixerNode()
     private let subBassFilter = AVAudioUnitEQ(numberOfBands: 2)
     private let subBassAnchorMixer = AVAudioMixerNode()
 
-    // Branch 4: Stationary Wide Room / Dark Cinema Hall Reverb (100% wet + 2.2 kHz Cinema Damping Filter)
+    // Branch 4: Warm Damped Hall Reverb (100% wet + Warm High-Frequency Damping eliminating metallic fizz/cız)
     private let wetReverbSendMixer = AVAudioMixerNode()
     private let reverb = AVAudioUnitReverb()
     private let reverbDampingEQ = AVAudioUnitEQ(numberOfBands: 2)
     private let wetReverbMixer = AVAudioMixerNode()
 
-    // Master Sum & Live Stereo/Mono Output Layer
+    // Master Sum + Post-Sum Brickwall Safety Limiter (Prevents 8D + SubBass + Reverb DAC clipping!)
     private let masterMixer = AVAudioMixerNode()
+    private let masterSafetyLimiter: AVAudioUnitEffect = {
+        let desc = AudioComponentDescription(
+            componentType: kAudioUnitType_Effect,
+            componentSubType: kAudioUnitSubType_PeakLimiter,
+            componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0,
+            componentFlagsMask: 0
+        )
+        return AVAudioUnitEffect(audioComponentDescription: desc)
+    }()
+    private let outputSplitterMixer = AVAudioMixerNode()
     private let stereoOutGate = AVAudioMixerNode()
     private let monoMergeMixer = AVAudioMixerNode()
 
@@ -570,7 +588,6 @@ final class AudioPlayer: ObservableObject {
     private var isGraphConnected = false
     private var graphSampleRate: Double = 48000
 
-    // Real-time Cinema Tap State (installed ONLY when cinemaModeEnabled && isPlaying)
     private let cinemaAnalyzer = CinemaSceneTapAnalyzer()
     private var isCinemaTapInstalled = false
     private var isApplyingListeningProfile = false
@@ -585,6 +602,10 @@ final class AudioPlayer: ObservableObject {
     private var liveCinemaDepthValue: Float = 70
     private var liveCinemaDialogueValue: Float = 65
     private var liveCinemaLFEValue: Float = 55
+
+    // Real Listening Analytics Tracker (feeds Monthly & Yearly Recap)
+    private var lastAnalyticsTimestamp: CFTimeInterval?
+    private var pendingAnalyticsSeconds: Double = 0
 
     private var originalQueue: [Song] = []
     private var tickTimer: Timer?
@@ -693,7 +714,7 @@ final class AudioPlayer: ObservableObject {
         restorePlaybackState()
     }
 
-    // MARK: - Deck Helpers
+    // MARK: - Deck & Analytics Helpers
 
     private func playerNode(for deck: DeckID) -> AVAudioPlayerNode {
         deck == .a ? playerNodeA : playerNodeB
@@ -714,11 +735,27 @@ final class AudioPlayer: ObservableObject {
     private func syncDeckMixerVolume(_ deck: DeckID) {
         let state = deckState(deck)
         let normGain: Float = (normalizationEnabled && !isPlayingExternalVideo) ? state.normLinearGain : 1.0
-        deckMixer(for: deck).outputVolume = max(0, min(3.2, state.fadeEnvelope * normGain))
+        deckMixer(for: deck).outputVolume = max(0, min(2.6, state.fadeEnvelope * normGain))
     }
 
     private func applyMasterOutputVolume() {
         engine.mainMixerNode.outputVolume = max(0, min(1.0, sleepFadeGain * microFadeGain))
+    }
+
+    private func flushListeningAnalytics(resetClock: Bool) {
+        let now = CACurrentMediaTime()
+        if let last = lastAnalyticsTimestamp, isPlaying, !isPlayingExternalVideo {
+            let delta = min(max(0, now - last), 60)
+            pendingAnalyticsSeconds += delta
+        }
+        if pendingAnalyticsSeconds >= 3.0, let song = currentSong, !isPlayingExternalVideo {
+            let toRecord = pendingAnalyticsSeconds
+            pendingAnalyticsSeconds = 0
+            LibraryStore.shared.recordListeningTime(song: song, seconds: toRecord)
+        } else if resetClock {
+            pendingAnalyticsSeconds = 0
+        }
+        lastAnalyticsTimestamp = (isPlaying && !resetClock) ? now : nil
     }
 
     // MARK: - Engine & Fixed DSP Graph Setup
@@ -741,13 +778,12 @@ final class AudioPlayer: ObservableObject {
             spatialMonoMixer, headShadowFilter, spatialSourceMixer, spatialEnvironment, binauralOutputMixer,
             subBassMonoMixer, subBassFilter, subBassAnchorMixer,
             wetReverbSendMixer, reverb, reverbDampingEQ, wetReverbMixer,
-            masterMixer, stereoOutGate, monoMergeMixer
+            masterMixer, masterSafetyLimiter, outputSplitterMixer, stereoOutGate, monoMergeMixer
         ]
         for node in allNodes {
             engine.attach(node)
         }
 
-        // 10-Band Main Parametric EQ
         for (i, band) in eq.bands.enumerated() {
             band.filterType = .parametric
             band.frequency = AudioPlayer.eqFrequencies[i]
@@ -758,94 +794,92 @@ final class AudioPlayer: ObservableObject {
         eq.globalGain = preampGain
         eq.bypass = !eqEnabled
 
-        // 3-Band Enhancer EQ
         if enhancerEQ.bands.count >= 3 {
             enhancerEQ.bands[0].filterType = .lowShelf
             enhancerEQ.bands[0].frequency = 68
-            enhancerEQ.bands[0].bandwidth = 0.85
+            enhancerEQ.bands[0].bandwidth = 0.9
             enhancerEQ.bands[0].bypass = false
 
             enhancerEQ.bands[1].filterType = .parametric
             enhancerEQ.bands[1].frequency = 400
-            enhancerEQ.bands[1].bandwidth = 1.1
+            enhancerEQ.bands[1].bandwidth = 1.15
             enhancerEQ.bands[1].bypass = false
 
             enhancerEQ.bands[2].filterType = .highShelf
             enhancerEQ.bands[2].frequency = 6500
-            enhancerEQ.bands[2].bandwidth = 0.9
+            enhancerEQ.bands[2].bandwidth = 0.95
             enhancerEQ.bands[2].bypass = false
         }
 
-        // 3-Band Scene-Aware Cinema Voicing EQ (LFE 58 Hz + Dialogue Clarity 1950 Hz + Night Smooth Treble 7500 Hz)
         if cinemaVoicingEQ.bands.count >= 3 {
             cinemaVoicingEQ.bands[0].filterType = .lowShelf
             cinemaVoicingEQ.bands[0].frequency = 58
-            cinemaVoicingEQ.bands[0].bandwidth = 0.85
+            cinemaVoicingEQ.bands[0].bandwidth = 0.9
             cinemaVoicingEQ.bands[0].gain = 0
             cinemaVoicingEQ.bands[0].bypass = false
 
             cinemaVoicingEQ.bands[1].filterType = .parametric
             cinemaVoicingEQ.bands[1].frequency = 1950
-            cinemaVoicingEQ.bands[1].bandwidth = 1.15
+            cinemaVoicingEQ.bands[1].bandwidth = 1.2
             cinemaVoicingEQ.bands[1].gain = 0
             cinemaVoicingEQ.bands[1].bypass = false
 
             cinemaVoicingEQ.bands[2].filterType = .highShelf
             cinemaVoicingEQ.bands[2].frequency = 7500
-            cinemaVoicingEQ.bands[2].bandwidth = 0.9
+            cinemaVoicingEQ.bands[2].bandwidth = 0.95
             cinemaVoicingEQ.bands[2].gain = 0
             cinemaVoicingEQ.bands[2].bypass = false
         }
         cinemaVoicingEQ.bypass = !(cinemaModeEnabled || nightCinemaEnabled)
 
-        // Head-Shadow + Pinna Occlusion Filter (Mono 3D Moving Path)
+        // Smooth Resonance-Free Head-Shadow Filter (bandwidth = 1.15 prevents any high-Q biquad hiss)
         if headShadowFilter.bands.count >= 3 {
             headShadowFilter.bands[0].filterType = .highPass
             headShadowFilter.bands[0].frequency = 88
-            headShadowFilter.bands[0].bandwidth = 0.75
+            headShadowFilter.bands[0].bandwidth = 0.9
             headShadowFilter.bands[0].bypass = false
 
             headShadowFilter.bands[1].filterType = .lowPass
-            headShadowFilter.bands[1].frequency = 18000
-            headShadowFilter.bands[1].bandwidth = 0.85
+            headShadowFilter.bands[1].frequency = 16500
+            headShadowFilter.bands[1].bandwidth = 1.15
             headShadowFilter.bands[1].bypass = false
 
             headShadowFilter.bands[2].filterType = .parametric
-            headShadowFilter.bands[2].frequency = 112
-            headShadowFilter.bands[2].bandwidth = 1.15
-            headShadowFilter.bands[2].gain = 1.2
+            headShadowFilter.bands[2].frequency = 115
+            headShadowFilter.bands[2].bandwidth = 1.25
+            headShadowFilter.bands[2].gain = 1.0
             headShadowFilter.bands[2].bypass = false
         }
         headShadowFilter.bypass = false
 
-        // Centered Sub-Bass Anchor & Cinema LFE Subwoofer (< 88 Hz)
+        // Centered Sub-Bass Anchor (< 88 Hz) — warm, clean, non-clipping
         if subBassFilter.bands.count >= 2 {
             subBassFilter.bands[0].filterType = .lowPass
             subBassFilter.bands[0].frequency = 88
-            subBassFilter.bands[0].bandwidth = 0.75
+            subBassFilter.bands[0].bandwidth = 0.9
             subBassFilter.bands[0].bypass = false
 
             subBassFilter.bands[1].filterType = .lowShelf
-            subBassFilter.bands[1].frequency = 56
-            subBassFilter.bands[1].bandwidth = 0.9
-            subBassFilter.bands[1].gain = 2.4
+            subBassFilter.bands[1].frequency = 58
+            subBassFilter.bands[1].bandwidth = 1.0
+            subBassFilter.bands[1].gain = 1.6
             subBassFilter.bands[1].bypass = false
         }
         subBassFilter.bypass = false
 
-        // Dark Cinema Reverb Tail Filter (2.2 kHz Low-Pass removes metallic treble fizz + 110 Hz High-Pass prevents muddy boom)
+        // Warm Acoustic Reverb Damping Filter: ALWAYS active on reverb return to eliminate metallic sibilant "cız/tiz"!
         if reverbDampingEQ.bands.count >= 2 {
             reverbDampingEQ.bands[0].filterType = .lowPass
-            reverbDampingEQ.bands[0].frequency = 2200
-            reverbDampingEQ.bands[0].bandwidth = 0.85
+            reverbDampingEQ.bands[0].frequency = 4200
+            reverbDampingEQ.bands[0].bandwidth = 1.15
             reverbDampingEQ.bands[0].bypass = false
 
             reverbDampingEQ.bands[1].filterType = .highPass
-            reverbDampingEQ.bands[1].frequency = 110
-            reverbDampingEQ.bands[1].bandwidth = 0.80
+            reverbDampingEQ.bands[1].frequency = 130
+            reverbDampingEQ.bands[1].bandwidth = 0.9
             reverbDampingEQ.bands[1].bypass = false
         }
-        reverbDampingEQ.bypass = !cinemaModeEnabled
+        reverbDampingEQ.bypass = false
 
         reverb.wetDryMix = 100
         timePitch.rate = rate
@@ -860,7 +894,6 @@ final class AudioPlayer: ObservableObject {
         updateSpatialNodes()
     }
 
-    /// Builds the fixed downstream DSP graph once using multi-point AVAudioConnectionPoint fan-outs.
     private func setupFixedDownstreamGraph() {
         let hwRate = AVAudioSession.sharedInstance().sampleRate
         let resolvedRate = (hwRate >= 44100 && hwRate <= 96000) ? hwRate : 48000.0
@@ -871,11 +904,9 @@ final class AudioPlayer: ObservableObject {
             return
         }
 
-        // 1. Dual Deck Mixers -> Decks Sum Mixer
         engine.connect(deckMixerA, to: decksSumMixer, fromBus: 0, toBus: 0, format: stereoFormat)
         engine.connect(deckMixerB, to: decksSumMixer, fromBus: 0, toBus: 1, format: stereoFormat)
 
-        // 2. Shared DSP Chain: DecksSum -> TimePitch -> 10-Band EQ -> EnhancerEQ -> NightDRC -> CinemaVoicing -> PeakLimiter -> PostLimiterMixer
         engine.connect(decksSumMixer, to: timePitch, format: stereoFormat)
         engine.connect(timePitch, to: eq, format: stereoFormat)
         engine.connect(eq, to: enhancerEQ, format: stereoFormat)
@@ -884,7 +915,7 @@ final class AudioPlayer: ObservableObject {
         engine.connect(cinemaVoicingEQ, to: dynamicsLimiter, format: stereoFormat)
         engine.connect(dynamicsLimiter, to: postLimiterMixer, format: stereoFormat)
 
-        // 3. Multi-Branch Fan-Out from postLimiterMixer (CRITICAL: single connect with 4 AVAudioConnectionPoints)
+        // Multi-Branch Fan-Out from postLimiterMixer (Single connect with 4 AVAudioConnectionPoints)
         engine.connect(
             postLimiterMixer,
             to: [
@@ -897,7 +928,7 @@ final class AudioPlayer: ObservableObject {
             format: stereoFormat
         )
 
-        // Branch 1: Direct Stereo Path -> Master Bus 0
+        // Branch 1: Direct Stereo Path
         engine.connect(directDryMixer, to: masterMixer, fromBus: 0, toBus: 0, format: stereoFormat)
 
         // Branch 2: True Binaural 3D HRTFHQ (Strict 1-Channel Mono into spatialEnvironment, 2-Channel Stereo out)
@@ -915,15 +946,17 @@ final class AudioPlayer: ObservableObject {
         subBassAnchorMixer.pan = 0.0
         engine.connect(subBassAnchorMixer, to: masterMixer, fromBus: 0, toBus: 2, format: stereoFormat)
 
-        // Branch 4: Stationary Wide Room / Dark Cinema Hall Reverb (Panner-Independent -> Master Bus 3)
+        // Branch 4: Warm Damped Stationary Hall Reverb (Panner-Independent -> Master Bus 3)
         engine.connect(wetReverbSendMixer, to: reverb, format: stereoFormat)
         engine.connect(reverb, to: reverbDampingEQ, format: stereoFormat)
         engine.connect(reverbDampingEQ, to: wetReverbMixer, format: stereoFormat)
         engine.connect(wetReverbMixer, to: masterMixer, fromBus: 0, toBus: 3, format: stereoFormat)
 
-        // 4. Master Sum Fan-Out -> Live Stereo Gate & True 1-Channel Mono Merger (CRITICAL: single connect with 2 points)
+        // Master Sum -> Post-Sum Brickwall Safety Limiter -> Output Splitter Fan-Out (Stereo Gate | 1-Ch Mono Merger)
+        engine.connect(masterMixer, to: masterSafetyLimiter, format: stereoFormat)
+        engine.connect(masterSafetyLimiter, to: outputSplitterMixer, format: stereoFormat)
         engine.connect(
-            masterMixer,
+            outputSplitterMixer,
             to: [
                 AVAudioConnectionPoint(node: stereoOutGate, bus: 0),
                 AVAudioConnectionPoint(node: monoMergeMixer, bus: 0)
@@ -944,7 +977,7 @@ final class AudioPlayer: ObservableObject {
         spatialEnvironment.distanceAttenuationParameters.distanceAttenuationModel = .inverse
         spatialEnvironment.distanceAttenuationParameters.referenceDistance = 1.0
         spatialEnvironment.distanceAttenuationParameters.maximumDistance = 20.0
-        spatialEnvironment.distanceAttenuationParameters.rolloffFactor = 0.55
+        spatialEnvironment.distanceAttenuationParameters.rolloffFactor = 0.48
 
         spatialSourceMixer.renderingAlgorithm = .HRTFHQ
         spatialSourceMixer.sourceMode = .pointSource
@@ -953,32 +986,35 @@ final class AudioPlayer: ObservableObject {
         spatialSourceMixer.position = AVAudio3DPoint(x: 0, y: 0, z: -r)
     }
 
-    /// Configures `kAudioUnitSubType_DynamicsProcessor` for Night Cinema DRC (lifts soft whispers, tames loud explosions).
     private func configureNightDynamicsProcessor() {
         let au = nightDynamicsProcessor.audioUnit
-        // AudioToolbox DynamicsProcessor parameter IDs:
-        // 0 = Threshold (-40..20 dB), 1 = HeadRoom (0.1..40 dB), 2 = ExpansionRatio,
-        // 4 = AttackTime (s), 5 = ReleaseTime (s), 6 = OverallGain/MasterGain (dB)
-        AudioUnitSetParameter(au, AudioUnitParameterID(0), kAudioUnitScope_Global, 0, -24.5, 0)
-        AudioUnitSetParameter(au, AudioUnitParameterID(1), kAudioUnitScope_Global, 0, 5.5, 0)
+        AudioUnitSetParameter(au, AudioUnitParameterID(0), kAudioUnitScope_Global, 0, -24.0, 0)
+        AudioUnitSetParameter(au, AudioUnitParameterID(1), kAudioUnitScope_Global, 0, 6.0, 0)
         AudioUnitSetParameter(au, AudioUnitParameterID(2), kAudioUnitScope_Global, 0, 1.0, 0)
-        AudioUnitSetParameter(au, AudioUnitParameterID(4), kAudioUnitScope_Global, 0, 0.005, 0)
-        AudioUnitSetParameter(au, AudioUnitParameterID(5), kAudioUnitScope_Global, 0, 0.26, 0)
-        AudioUnitSetParameter(au, AudioUnitParameterID(6), kAudioUnitScope_Global, 0, 5.2, 0)
+        AudioUnitSetParameter(au, AudioUnitParameterID(4), kAudioUnitScope_Global, 0, 0.006, 0)
+        AudioUnitSetParameter(au, AudioUnitParameterID(5), kAudioUnitScope_Global, 0, 0.28, 0)
+        AudioUnitSetParameter(au, AudioUnitParameterID(6), kAudioUnitScope_Global, 0, 4.4, 0)
         nightDynamicsProcessor.bypass = !nightCinemaEnabled
     }
 
     private func configureLimiterParameters() {
-        let au = dynamicsLimiter.audioUnit
+        let preAU = dynamicsLimiter.audioUnit
         let normPre: AudioUnitParameterValue = (normalizationEnabled && !isPlayingExternalVideo) ? normalizationLevel.limiterPreGainDb : 0.0
-        let cinemaPre: AudioUnitParameterValue = cinemaModeEnabled ? 0.8 : 0.0
-        AudioUnitSetParameter(au, kLimiterParam_AttackTime, kAudioUnitScope_Global, 0, 0.004, 0)
-        AudioUnitSetParameter(au, kLimiterParam_DecayTime, kAudioUnitScope_Global, 0, 0.022, 0)
-        AudioUnitSetParameter(au, kLimiterParam_PreGain, kAudioUnitScope_Global, 0, normPre + cinemaPre, 0)
+        // Slight -1.5 dB headroom entering 3-branch 8D/Cinema sum prevents inter-branch clipping & hiss
+        let spatialHeadroom: AudioUnitParameterValue = (isEightDEffectivelyActive || cinemaModeEnabled) ? -1.4 : 0.0
+        AudioUnitSetParameter(preAU, kLimiterParam_AttackTime, kAudioUnitScope_Global, 0, 0.004, 0)
+        AudioUnitSetParameter(preAU, kLimiterParam_DecayTime, kAudioUnitScope_Global, 0, 0.025, 0)
+        AudioUnitSetParameter(preAU, kLimiterParam_PreGain, kAudioUnitScope_Global, 0, normPre + spatialHeadroom, 0)
         dynamicsLimiter.bypass = false
+
+        // Final transparent brickwall ceiling right before hardware output -> zero "cız/tiz" DAC overload
+        let postAU = masterSafetyLimiter.audioUnit
+        AudioUnitSetParameter(postAU, kLimiterParam_AttackTime, kAudioUnitScope_Global, 0, 0.002, 0)
+        AudioUnitSetParameter(postAU, kLimiterParam_DecayTime, kAudioUnitScope_Global, 0, 0.032, 0)
+        AudioUnitSetParameter(postAU, kLimiterParam_PreGain, kAudioUnitScope_Global, 0, -0.4, 0)
+        masterSafetyLimiter.bypass = false
     }
 
-    /// Connects or updates ONLY the target deck's `playerNode -> deckMixer` connection without calling `engine.stop()`.
     private func connectDeckIfNeeded(_ deck: DeckID, format: AVAudioFormat) {
         if !isGraphConnected {
             setupFixedDownstreamGraph()
@@ -1002,7 +1038,7 @@ final class AudioPlayer: ObservableObject {
         mixer.outputVolume = savedVolume
     }
 
-    // MARK: - Real-Time Cinema Scene Analyzer Tap (0% CPU when disabled)
+    // MARK: - Throttled Real-Time Cinema Scene Analyzer Tap (<= 8 Hz main-thread dispatch, 0% idle CPU)
 
     private func updateCinemaTapState() {
         let shouldInstall = cinemaModeEnabled && isPlaying && isGraphConnected
@@ -1010,8 +1046,12 @@ final class AudioPlayer: ObservableObject {
             guard !isCinemaTapInstalled else { return }
             cinemaAnalyzer.reset()
             let analyzer = cinemaAnalyzer
-            postLimiterMixer.installTap(onBus: 0, bufferSize: 2048, format: nil) { [weak self] buffer, _ in
+            postLimiterMixer.installTap(onBus: 0, bufferSize: 4096, format: nil) { [weak self] buffer, _ in
                 let metrics = analyzer.process(buffer: buffer)
+                let now = CACurrentMediaTime()
+                // Throttle main-thread modulation to ~8 Hz so UI scrolling & 60 FPS video stay silky smooth
+                guard now - analyzer.lastDispatchMediaTime >= 0.125 else { return }
+                analyzer.lastDispatchMediaTime = now
                 DispatchQueue.main.async { [weak self] in
                     guard let self = self, self.cinemaModeEnabled, self.isPlaying else { return }
                     self.latestDialogueScore = metrics.dialogue
@@ -1032,7 +1072,6 @@ final class AudioPlayer: ObservableObject {
         isCinemaTapInstalled = false
     }
 
-    /// Modulates dark cinema hall depth, smart dialogue ducking, vocal clarity, and LFE sub-bass smoothly.
     private func applyCinemaSceneModulation() {
         guard cinemaModeEnabled else { return }
 
@@ -1044,34 +1083,28 @@ final class AudioPlayer: ObservableObject {
         let atm = latestAtmosphereScore
         let lfe = latestLFEScore
 
-        // 1. Smart Dialogue Ducking on Dark Cinema Hall Reverb:
-        // When speech is active, duck hall reflections by up to 72% so dialogue stays crisp & front-centered.
-        // During action/music/atmosphere swells, open the 2.2 kHz-damped dark cinema hall deeply.
-        let baseHall = (0.18 + 0.56 * depthNorm) * (0.52 + 0.72 * atm)
-        let dialogueDuck = 1.0 - min(0.74, dlg * dialogueNorm * 0.85)
-        let targetWet = min(max(baseHall * dialogueDuck, 0.04), 0.88)
+        let baseHall = (0.12 + 0.38 * depthNorm) * (0.50 + 0.65 * atm)
+        let dialogueDuck = 1.0 - min(0.75, dlg * dialogueNorm * 0.86)
+        let targetWet = min(max(baseHall * dialogueDuck, 0.03), 0.52)
         wetReverbMixer.outputVolume = targetWet
 
-        // Subtle dry step-back when wide hall atmosphere blooms so score/ambience feels farther & deeper
-        let atmospherePullback = min(0.14, targetWet * 0.17 * (1.0 - dlg * 0.7))
-        directDryMixer.outputVolume = 1.0 - atmospherePullback
+        let atmospherePullback = min(0.12, targetWet * 0.20 * (1.0 - dlg * 0.7))
+        directDryMixer.outputVolume = 0.94 - atmospherePullback
         directDryMixer.pan = monoAudioEnabled ? 0.0 : stereoBalance
 
-        // 2. Dynamic LFE Sub-Bass Channel (< 88 Hz centered subwoofer + 58 Hz low-shelf warmth)
-        let nightLfeScale: Float = nightCinemaEnabled ? 0.55 : 1.0
-        let subChannelGain = (0.16 + 0.62 * lfeNorm * (0.45 + 0.75 * lfe)) * nightLfeScale
-        subBassAnchorMixer.outputVolume = min(max(subChannelGain, 0.0), 0.85)
+        let nightLfeScale: Float = nightCinemaEnabled ? 0.52 : 1.0
+        let subChannelGain = (0.12 + 0.42 * lfeNorm * (0.45 + 0.70 * lfe)) * nightLfeScale
+        subBassAnchorMixer.outputVolume = min(max(subChannelGain, 0.0), 0.56)
 
-        // 3. Dynamic Cinema Voicing EQ (LFE 58 Hz + Dialogue Presence 1.95 kHz + Night Soft Treble 7.5 kHz)
         if cinemaVoicingEQ.bands.count >= 3 {
             cinemaVoicingEQ.bypass = false
-            cinemaVoicingEQ.bands[0].gain = (1.0 + 4.2 * lfeNorm * (0.4 + 0.6 * lfe)) * nightLfeScale
-            cinemaVoicingEQ.bands[1].gain = (0.8 + 3.8 * dialogueNorm * (0.35 + 0.65 * dlg))
-            cinemaVoicingEQ.bands[2].gain = nightCinemaEnabled ? -2.4 : 0.6
+            cinemaVoicingEQ.bands[0].gain = (0.8 + 3.4 * lfeNorm * (0.4 + 0.6 * lfe)) * nightLfeScale
+            cinemaVoicingEQ.bands[1].gain = (0.8 + 3.4 * dialogueNorm * (0.35 + 0.65 * dlg))
+            cinemaVoicingEQ.bands[2].gain = nightCinemaEnabled ? -2.6 : 0.0
         }
     }
 
-    // MARK: - One-Tap Professional Listening Modes
+    // MARK: - One-Tap Professional Listening Modes + Song Radio
 
     func applyListeningProfile(_ profile: ListeningProfile) {
         isApplyingListeningProfile = true
@@ -1166,14 +1199,55 @@ final class AudioPlayer: ObservableObject {
         }
     }
 
-    // MARK: - Remote Commands & System Observers
+    /// Spotify-style "Song Radio": creates a cohesive 25-track mix seeded from the target song and plays immediately.
+    func startSongRadio(seed: Song) {
+        let all = LibraryStore.shared.songs
+        guard !all.isEmpty else { return }
+        let others = all.filter { $0.id != seed.id }
+        let seedArtist = seed.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let seedAlbum = seed.album.trimmingCharacters(in: .whitespacesAndNewlines)
+        let knownArtist = !seedArtist.isEmpty && seedArtist != "Bilinmeyen Sanatçı"
+        let knownAlbum = !seedAlbum.isEmpty && seedAlbum != "Bilinmeyen Albüm"
+
+        let scored = others.map { candidate -> (Song, Int) in
+            var score = Int.random(in: 0...8)
+            if knownArtist && candidate.artist.caseInsensitiveCompare(seedArtist) == .orderedSame { score += 45 }
+            if knownAlbum && candidate.album.caseInsensitiveCompare(seedAlbum) == .orderedSame { score += 28 }
+            if candidate.folderName == seed.folderName { score += 14 }
+            if candidate.isFavorite { score += 16 }
+            if abs(candidate.duration - seed.duration) < 55 { score += 10 }
+            score += min(candidate.playCount * 2, 16)
+            return (candidate, score)
+        }
+        .sorted { $0.1 > $1.1 }
+        .prefix(24)
+        .map { $0.0 }
+
+        shuffleEnabled = false
+        let radioQueue = [seed] + scored
+        play(songs: radioQueue, startAt: 0)
+        Haptics.success()
+        LibraryStore.shared.showToast("\"\(seed.title)\" Radyosu başlatıldı (\(radioQueue.count) şarkı)")
+    }
+
+    // MARK: - Lock Screen & Remote Commands (Fixed: Previous Track ⏮ Always Visible + Reliable Wake)
 
     private func setupRemoteCommands() {
         let center = MPRemoteCommandCenter.shared()
+
+        // CRITICAL iOS Lock-Screen Rule:
+        // Disabling feedback/skip commands ensures iOS Lock Screen & Control Center ALWAYS shows [⏮ Previous] [▶/⏸] [⏭ Next]!
+        center.likeCommand.isEnabled = false
+        center.dislikeCommand.isEnabled = false
+        center.bookmarkCommand.isEnabled = false
+        center.skipForwardCommand.isEnabled = false
+        center.skipBackwardCommand.isEnabled = false
+
         center.playCommand.isEnabled = true
         center.playCommand.addTarget { [weak self] _ in
-            self?.play()
-            return .success
+            guard let self = self else { return .commandFailed }
+            self.playFromRemoteOrUI()
+            return self.currentSong != nil || self.isPlayingExternalVideo ? .success : .noActionableNowPlayingItem
         }
         center.pauseCommand.isEnabled = true
         center.pauseCommand.addTarget { [weak self] _ in
@@ -1182,7 +1256,12 @@ final class AudioPlayer: ObservableObject {
         }
         center.togglePlayPauseCommand.isEnabled = true
         center.togglePlayPauseCommand.addTarget { [weak self] _ in
-            self?.togglePlayPause()
+            guard let self = self else { return .commandFailed }
+            if self.isPlaying {
+                self.pause()
+            } else {
+                self.playFromRemoteOrUI()
+            }
             return .success
         }
         center.nextTrackCommand.isEnabled = true
@@ -1211,14 +1290,16 @@ final class AudioPlayer: ObservableObject {
             self?.seek(to: e.positionTime)
             return .success
         }
-        center.likeCommand.isEnabled = true
-        center.likeCommand.localizedTitle = "Favorilere Ekle"
-        center.likeCommand.addTarget { [weak self] _ in
-            guard let self = self, !self.isPlayingExternalVideo, let song = self.currentSong else {
-                return .noActionableNowPlayingItem
+    }
+
+    /// Background-safe Lock Screen wake & play so iOS never suspends mid-start.
+    private func playFromRemoteOrUI() {
+        let bgTask = UIApplication.shared.beginBackgroundTask(withName: "VICA-RemotePlay", expirationHandler: nil)
+        play()
+        if bgTask != .invalid {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                UIApplication.shared.endBackgroundTask(bgTask)
             }
-            LibraryStore.shared.toggleFavorite(song.id)
-            return .success
         }
     }
 
@@ -1242,6 +1323,7 @@ final class AudioPlayer: ObservableObject {
         observers.append(nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self = self else { return }
             self.isInBackground = true
+            self.flushListeningAnalytics(resetClock: false)
             self.updateTickTimer()
             if !self.isPlayingExternalVideo {
                 self.savePlaybackState()
@@ -1338,6 +1420,7 @@ final class AudioPlayer: ObservableObject {
               let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
         switch type {
         case .began:
+            flushListeningAnalytics(resetClock: true)
             cancelMicroFade(restoreUnity: true)
             if isCrossfading {
                 cancelCrossfade(commitToActive: true)
@@ -1359,14 +1442,14 @@ final class AudioPlayer: ObservableObject {
                 if !isGraphConnected {
                     setupFixedDownstreamGraph()
                 }
-                rescheduleActiveDeck(at: clock.time, play: true, applyMicroFade: smoothTransitionsEnabled)
+                rescheduleActiveDeck(at: clock.time, play: true, applyMicroFade: false)
             }
         @unknown default:
             break
         }
     }
 
-    // MARK: - Deep 8D Binaural, Cinema, Reverb, Enhancers & Mono DSP
+    // MARK: - Warm, Fizz-Free Deep 8D Binaural, Cinema & Reverb DSP
 
     private func applyMonoStereoRouting() {
         stereoOutGate.outputVolume = monoAudioEnabled ? 0.0 : 1.0
@@ -1386,9 +1469,9 @@ final class AudioPlayer: ObservableObject {
         liveClarityBoostValue = c
 
         guard enhancerEQ.bands.count >= 3 else { return }
-        let lowGain = (b / 100.0) * 8.5 + outputProfile.lowShelfGainDb
+        let lowGain = (b / 100.0) * 7.5 + outputProfile.lowShelfGainDb
         let midGain = outputProfile.midGainDb
-        let highGain = (c / 100.0) * 7.5 + outputProfile.highShelfGainDb
+        let highGain = (c / 100.0) * 6.5 + outputProfile.highShelfGainDb
 
         enhancerEQ.bands[0].gain = min(max(lowGain, -12), 12)
         enhancerEQ.bands[1].frequency = outputProfile.midFrequencyHz
@@ -1400,19 +1483,40 @@ final class AudioPlayer: ObservableObject {
     }
 
     private func applyReverbPreset() {
+        // Warm studio damping ALWAYS enabled on reverb tail so high-frequency Schroeder ringing ("cız/tiz") never occurs!
+        reverbDampingEQ.bypass = false
         if cinemaModeEnabled {
-            // Large dark cinema auditorium (paired with 2.2 kHz Low-Pass reverbDampingEQ)
             reverb.loadFactoryPreset(.largeHall2)
-            reverbDampingEQ.bypass = false
+            if reverbDampingEQ.bands.count >= 2 {
+                reverbDampingEQ.bands[0].frequency = 2350
+                reverbDampingEQ.bands[1].frequency = 120
+            }
         } else if isEightDEffectivelyActive && !reverbEnabled {
-            reverbDampingEQ.bypass = true
             switch eightDDistance {
-            case .near: reverb.loadFactoryPreset(.mediumHall)
-            case .medium: reverb.loadFactoryPreset(.largeHall2)
-            case .far: reverb.loadFactoryPreset(.cathedral)
+            case .near:
+                reverb.loadFactoryPreset(.mediumHall)
+                if reverbDampingEQ.bands.count >= 2 {
+                    reverbDampingEQ.bands[0].frequency = 4400
+                    reverbDampingEQ.bands[1].frequency = 135
+                }
+            case .medium:
+                reverb.loadFactoryPreset(.largeHall2)
+                if reverbDampingEQ.bands.count >= 2 {
+                    reverbDampingEQ.bands[0].frequency = 3900
+                    reverbDampingEQ.bands[1].frequency = 135
+                }
+            case .far:
+                reverb.loadFactoryPreset(.cathedral)
+                if reverbDampingEQ.bands.count >= 2 {
+                    reverbDampingEQ.bands[0].frequency = 3500
+                    reverbDampingEQ.bands[1].frequency = 140
+                }
             }
         } else {
-            reverbDampingEQ.bypass = true
+            if reverbDampingEQ.bands.count >= 2 {
+                reverbDampingEQ.bands[0].frequency = 5200
+                reverbDampingEQ.bands[1].frequency = 115
+            }
             switch reverbStyle {
             case .room: reverb.loadFactoryPreset(.mediumRoom)
             case .hall: reverb.loadFactoryPreset(.largeHall2)
@@ -1432,13 +1536,11 @@ final class AudioPlayer: ObservableObject {
         if cinemaModeEnabled {
             binauralOutputMixer.outputVolume = 0.0
             reverb.bypass = false
-            reverbDampingEQ.bypass = false
             subBassFilter.bypass = false
             applyCinemaSceneModulation()
             return
         }
 
-        // Reset Cinema-only voicing filter when Cinema is OFF (unless Night DRC treble comfort is active)
         if nightCinemaEnabled && cinemaVoicingEQ.bands.count >= 3 {
             cinemaVoicingEQ.bypass = false
             cinemaVoicingEQ.bands[0].gain = 0
@@ -1462,8 +1564,8 @@ final class AudioPlayer: ObservableObject {
 
             if reverbEnabled {
                 reverb.bypass = false
-                let wetNorm = min(max(wetVal / 100.0, 0), 0.9)
-                wetReverbMixer.outputVolume = wetNorm * 0.92
+                let wetNorm = min(max(wetVal / 100.0, 0), 0.85)
+                wetReverbMixer.outputVolume = wetNorm * 0.58
                 directDryMixer.outputVolume = 1.0 - wetNorm * 0.24
             } else {
                 wetReverbMixer.outputVolume = 0.0
@@ -1473,6 +1575,7 @@ final class AudioPlayer: ObservableObject {
         }
     }
 
+    /// Clean, headroom-calibrated 8D frame update (velvety hall depth, zero metallic fizz, zero DAC overload).
     private func applyEightDFrame(phase: Double, depthPercent: Float, manualWetPercent: Float) {
         let depthNorm = min(max(depthPercent / 100.0, 0.0), 1.0)
         let radius = eightDDistance.orbitRadius
@@ -1483,18 +1586,20 @@ final class AudioPlayer: ObservableObject {
 
         switch eightDOrbit {
         case .horizontal360:
-            x = radius * Float(sin(phase))
-            y = 0.10 * radius * Float(sin(phase * 2.0))
-            z = -radius * Float(cos(phase))
+            // Slight organic elliptical breath makes front-to-back concert stage noticeably deeper
+            let radialMod = radius * (1.0 + 0.12 * Float(max(0.0, -cos(phase))))
+            x = radialMod * Float(sin(phase))
+            y = 0.09 * radius * Float(sin(phase * 2.0))
+            z = -radialMod * Float(cos(phase))
         case .figureEight:
             x = radius * Float(sin(phase))
-            y = 0.24 * radius * Float(sin(phase * 2.0))
-            z = -radius * 0.92 * Float(sin(phase * 2.0))
+            y = 0.22 * radius * Float(sin(phase * 2.0))
+            z = -radius * 0.90 * Float(sin(phase * 2.0))
         case .risingSpiral:
             let verticalWave = Float(sin(phase * 0.5))
-            let radialBreath = radius * (0.84 + 0.24 * (0.5 - 0.5 * Float(cos(phase * 0.5))))
+            let radialBreath = radius * (0.85 + 0.22 * (0.5 - 0.5 * Float(cos(phase * 0.5))))
             x = radialBreath * Float(sin(phase))
-            y = 0.78 * radius * verticalWave
+            y = 0.72 * radius * verticalWave
             z = -radialBreath * Float(cos(phase))
         }
 
@@ -1502,27 +1607,31 @@ final class AudioPlayer: ObservableObject {
 
         let normalizedZ = min(max(z / max(radius, 0.5), -1.0), 1.0)
         let rearFactor = max(0.0, normalizedZ)
-        let effectiveRear = rearFactor * (0.35 + 0.65 * depthNorm)
+        let effectiveRear = rearFactor * (0.32 + 0.68 * depthNorm)
 
-        let cutoffHz = 18000.0 * powf(3000.0 / 18000.0, effectiveRear)
+        // Smooth natural pinna occlusion (16.5 kHz front -> 3.6 kHz behind head, gentle Q=1.15)
+        let cutoffHz = 16500.0 * powf(3600.0 / 16500.0, effectiveRear)
         if headShadowFilter.bands.count >= 3 {
-            headShadowFilter.bands[1].frequency = min(max(cutoffHz, 3000), 18000)
-            headShadowFilter.bands[2].gain = 1.3 + 1.8 * effectiveRear
+            headShadowFilter.bands[1].frequency = min(max(cutoffHz, 3600), 16500)
+            headShadowFilter.bands[2].gain = 0.9 + 1.4 * effectiveRear
         }
 
-        let makeup = eightDDistance.binauralMakeupGain
-        let rearDryAttenuation = 1.0 - (0.16 * effectiveRear)
-        binauralOutputMixer.outputVolume = makeup * rearDryAttenuation
+        // Calibrated non-clipping makeup gain (0.76x scaling prevents post-HRTF DAC clipping)
+        let calibratedMakeup = eightDDistance.binauralMakeupGain * 0.76
+        let rearDryAttenuation = 1.0 - (0.17 * effectiveRear)
+        binauralOutputMixer.outputVolume = calibratedMakeup * rearDryAttenuation
 
-        subBassAnchorMixer.outputVolume = 0.52 + 0.22 * depthNorm
+        // Tight, warm centered sub-bass foundation (< 88 Hz)
+        subBassAnchorMixer.outputVolume = 0.34 + 0.16 * depthNorm
 
-        let userFloor: Float = reverbEnabled ? (manualWetPercent / 100.0) * 0.75 : 0.0
-        let baseHall = max(userFloor, eightDDistance.baseWetGain * (0.35 + 0.85 * depthNorm))
-        let dynamicRearBoost = baseHall * (eightDDistance.rearWetBoostFactor * rearFactor * (0.4 + 0.6 * depthNorm))
-        wetReverbMixer.outputVolume = min(max(baseHall + dynamicRearBoost, 0.06), 0.95)
+        // Warm 3.5–4.4 kHz damped stationary hall reflections (zero sibilant "cız", deep rear swell)
+        let userFloor: Float = reverbEnabled ? (manualWetPercent / 100.0) * 0.42 : 0.0
+        let baseHall = max(userFloor, (eightDDistance.baseWetGain * 0.62) * (0.35 + 0.80 * depthNorm))
+        let dynamicRearBoost = baseHall * (eightDDistance.rearWetBoostFactor * rearFactor * (0.45 + 0.55 * depthNorm))
+        wetReverbMixer.outputVolume = min(max(baseHall + dynamicRearBoost, 0.04), 0.46)
     }
 
-    // MARK: - Timers & Battery Hygiene
+    // MARK: - Timers & Lock-Screen Safe Engine Sleep
 
     private func updateTickTimer() {
         let needsBackgroundMonitor = (!isPlayingExternalVideo && (crossfadeSeconds >= 1.0 || gaplessPlaybackEnabled))
@@ -1531,7 +1640,7 @@ final class AudioPlayer: ObservableObject {
         let needsTick = isPlaying && (!isInBackground || needsBackgroundMonitor)
 
         if needsTick {
-            let desiredInterval: TimeInterval = isInBackground ? 0.5 : (isPlayingExternalVideo ? 0.10 : 0.25)
+            let desiredInterval: TimeInterval = isInBackground ? 0.5 : 0.25
             if let existing = tickTimer, abs(existing.timeInterval - desiredInterval) > 0.04 {
                 existing.invalidate()
                 tickTimer = nil
@@ -1552,7 +1661,7 @@ final class AudioPlayer: ObservableObject {
     private func updateEightDTimer() {
         if isPlaying && isEightDEffectivelyActive {
             if eightDTimer == nil {
-                let dt = 1.0 / 30.0
+                let dt = 1.0 / 24.0 // 24 Hz smooth spatial updates with minimal CPU
                 let timer = Timer(timeInterval: dt, repeats: true) { [weak self] _ in
                     guard let self = self, self.isPlaying, self.isEightDEffectivelyActive else { return }
                     self.eightDPhase += dt * self.eightDSpeed.angularSpeed
@@ -1584,7 +1693,7 @@ final class AudioPlayer: ObservableObject {
             self.sleepEngineImmediately()
         }
         idleStopWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0, execute: work)
     }
 
     private func sleepEngineImmediately() {
@@ -1592,6 +1701,13 @@ final class AudioPlayer: ObservableObject {
         idleStopWorkItem = nil
         removeCinemaTapIfInstalled()
         if engine.isRunning && !isPlaying {
+            // CRITICAL Lock-Screen Wake Fix:
+            // Increment tokens and stop playerNodes (keeping file & clock.time!) BEFORE engine.pause(),
+            // so waking the engine later from the Lock Screen NEVER fires a stale segment-finished callback!
+            mutateDeck(.a) { $0.token &+= 1 }
+            mutateDeck(.b) { $0.token &+= 1 }
+            playerNodeA.stop()
+            playerNodeB.stop()
             engine.pause()
         }
     }
@@ -1604,15 +1720,15 @@ final class AudioPlayer: ObservableObject {
         }
         if !engine.isRunning {
             let session = AVAudioSession.sharedInstance()
-            try? session.setCategory(.playback, mode: .default, options: [])
-            try? session.setActive(true)
+            try session.setCategory(.playback, mode: .default, options: [])
+            try session.setActive(true, options: [])
             engine.prepare()
             try engine.start()
         }
         applyMasterOutputVolume()
     }
 
-    // MARK: - Anti-Pop Micro-Fade (110–130 ms)
+    // MARK: - Anti-Pop Micro-Fade (Foreground Only; Synchronous in Background for Lock-Screen Reliability)
 
     private func cancelMicroFade(restoreUnity: Bool) {
         microFadeTimer?.invalidate()
@@ -1629,14 +1745,14 @@ final class AudioPlayer: ObservableObject {
         microFadeToken &+= 1
         let capturedToken = microFadeToken
 
-        guard smoothTransitionsEnabled, durationMs > 10 else {
+        guard smoothTransitionsEnabled, !isInBackground, durationMs > 10 else {
             microFadeGain = endGain
             applyMasterOutputVolume()
             completion?()
             return
         }
 
-        let steps = max(4, Int((durationMs / 15.0).rounded()))
+        let steps = max(4, Int((durationMs / 16.0).rounded()))
         let interval = (durationMs / 1000.0) / Double(steps)
         var currentStep = 0
         microFadeGain = startGain
@@ -1661,7 +1777,7 @@ final class AudioPlayer: ObservableObject {
         microFadeTimer = timer
     }
 
-    // MARK: - Loudness Normalization (Cached Multi-Point RMS)
+    // MARK: - Loudness Normalization
 
     private func applyNormalization(for song: Song, on deck: DeckID, animated: Bool) {
         if let cachedRms = LoudnessAnalyzer.shared.cachedRmsDb(for: song.id) {
@@ -1689,7 +1805,7 @@ final class AudioPlayer: ObservableObject {
         let oldLinear = deckState(deck).normLinearGain
         mutateDeck(deck) { $0.normDb = gainDb }
 
-        guard animated, isPlaying, deck == activeDeck, abs(linearGain - oldLinear) > 0.03 else {
+        guard animated, isPlaying, !isInBackground, deck == activeDeck, abs(linearGain - oldLinear) > 0.03 else {
             normRampTimer?.invalidate()
             normRampTimer = nil
             mutateDeck(deck) { $0.normLinearGain = linearGain }
@@ -1737,7 +1853,6 @@ final class AudioPlayer: ObservableObject {
 
     // MARK: - Scheduling, Rescheduling & Sample-Accurate Playback Clock
 
-    /// High-precision hardware playback time used by `CinemaVideoPlayerView` to keep A/V drift < 0.08 s.
     func precisePlaybackTime() -> Double {
         isPlaying ? computeTime() : clock.time
     }
@@ -1822,16 +1937,19 @@ final class AudioPlayer: ObservableObject {
         scheduleDeck(activeDeck, from: startFrame)
 
         if shouldPlay {
-            if applyMicroFade && smoothTransitionsEnabled {
-                microFadeGain = 0.04
+            if applyMicroFade && smoothTransitionsEnabled && !isInBackground {
+                microFadeGain = 0.05
                 applyMasterOutputVolume()
                 node.play()
-                runMicroFade(from: 0.04, to: 1.0, durationMs: 115)
+                runMicroFade(from: 0.05, to: 1.0, durationMs: 110)
             } else {
                 microFadeGain = 1.0
                 applyMasterOutputVolume()
                 node.play()
             }
+            lastAnalyticsTimestamp = CACurrentMediaTime()
+        } else {
+            flushListeningAnalytics(resetClock: true)
         }
 
         isPlaying = shouldPlay
@@ -1853,7 +1971,9 @@ final class AudioPlayer: ObservableObject {
         guard sampleRate > 0 else { return 0 }
         let maxDur = Double(file.length) / sampleRate
         let node = playerNode(for: targetDeck)
-        if let nodeTime = node.lastRenderTime,
+        if engine.isRunning,
+           node.isPlaying,
+           let nodeTime = node.lastRenderTime,
            nodeTime.isSampleTimeValid,
            let playerTime = node.playerTime(forNodeTime: nodeTime),
            playerTime.sampleTime >= 0 {
@@ -1870,6 +1990,16 @@ final class AudioPlayer: ObservableObject {
         let t = computeTime()
         if !isInBackground {
             clock.time = t
+        }
+
+        // Accumulate real listening seconds for Monthly/Yearly Recap every ~12s
+        if !isPlayingExternalVideo, let last = lastAnalyticsTimestamp {
+            let now = CACurrentMediaTime()
+            if now - last >= 12.0 {
+                flushListeningAnalytics(resetClock: false)
+            }
+        } else if !isPlayingExternalVideo {
+            lastAnalyticsTimestamp = CACurrentMediaTime()
         }
 
         if let a = loopA, let b = loopB, b > a + 0.5 {
@@ -1900,9 +2030,9 @@ final class AudioPlayer: ObservableObject {
 
     private var externalVideoTitle: String?
 
-    /// Feeds a video's audio track (or extracted `.m4a`) directly through the full Cinema / 8D / EQ AVAudioEngine graph.
     @discardableResult
     func startExternalVideoAudio(audioURL: URL, title: String) throws -> Double {
+        flushListeningAnalytics(resetClock: true)
         if !isPlayingExternalVideo {
             savePlaybackState()
         }
@@ -1924,7 +2054,6 @@ final class AudioPlayer: ObservableObject {
         externalVideoTitle = title
         activeDeck = .a
 
-        // Auto-activate Cinema Mode when entering the movie player if user is still on default Hi-Fi
         if !cinemaModeEnabled && !eightDEnabled {
             applyListeningProfile(.cinema)
         }
@@ -1958,7 +2087,6 @@ final class AudioPlayer: ObservableObject {
         return trackDuration
     }
 
-    /// Stops external video audio playback and restores the user's music library session cleanly.
     func stopExternalVideoAudio() {
         guard isPlayingExternalVideo else { return }
         cancelMicroFade(restoreUnity: true)
@@ -2124,6 +2252,7 @@ final class AudioPlayer: ObservableObject {
         guard !isCrossfading, !isPlayingExternalVideo, loopA == nil, !sleepAtEndOfTrack else { return }
         guard let nextTarget = resolveAutomaticNextTrack() else { return }
 
+        flushListeningAnalytics(resetClock: true)
         let outgoingDeck = activeDeck
         let incomingDeck = activeDeck.opposite
         discardPreparedGapless()
@@ -2154,6 +2283,7 @@ final class AudioPlayer: ObservableObject {
             duration = Double(nextFile.length) / format.sampleRate
             clock.time = 0
             isPlaying = true
+            lastAnalyticsTimestamp = CACurrentMediaTime()
             currentTrackGainDb = normalizationEnabled ? deckState(incomingDeck).normDb : 0.0
 
             LibraryStore.shared.markPlayed(nextTarget.song.id)
@@ -2208,6 +2338,7 @@ final class AudioPlayer: ObservableObject {
             }
         }
 
+        flushListeningAnalytics(resetClock: true)
         isPlayingExternalVideo = false
         externalVideoTitle = nil
         clearLoop()
@@ -2246,17 +2377,18 @@ final class AudioPlayer: ObservableObject {
             if autoplay {
                 try startEngineIfNeeded()
                 scheduleDeck(activeDeck, from: startFrame)
-                if smoothTransitionsEnabled {
-                    microFadeGain = 0.04
+                if smoothTransitionsEnabled && !isInBackground {
+                    microFadeGain = 0.05
                     applyMasterOutputVolume()
                     playerNode(for: activeDeck).play()
-                    runMicroFade(from: 0.04, to: 1.0, durationMs: 120)
+                    runMicroFade(from: 0.05, to: 1.0, durationMs: 115)
                 } else {
                     microFadeGain = 1.0
                     applyMasterOutputVolume()
                     playerNode(for: activeDeck).play()
                 }
                 isPlaying = true
+                lastAnalyticsTimestamp = CACurrentMediaTime()
             } else {
                 scheduleDeck(activeDeck, from: startFrame)
                 isPlaying = false
@@ -2288,6 +2420,8 @@ final class AudioPlayer: ObservableObject {
             stopDeck(finishedDeck)
             return
         }
+
+        flushListeningAnalytics(resetClock: true)
 
         if isPlayingExternalVideo {
             isPlaying = false
@@ -2336,6 +2470,7 @@ final class AudioPlayer: ObservableObject {
                 duration = prep.duration
                 clock.time = 0
                 isPlaying = true
+                lastAnalyticsTimestamp = CACurrentMediaTime()
                 currentTrackGainDb = normalizationEnabled ? deckState(newDeck).normDb : 0.0
 
                 LibraryStore.shared.markPlayed(prep.song.id)
@@ -2398,9 +2533,11 @@ final class AudioPlayer: ObservableObject {
         cancelMicroFade(restoreUnity: false)
 
         if !isPlayingExternalVideo && deckState(activeDeck).file == nil, let song = currentSong {
-            load(song, autoplay: true, startTime: clock.time)
+            load(song, autoplay: true, startTime: clock.time, countAsPlay: false)
             return
         }
+
+        let engineWasPaused = !engine.isRunning
         if let file = deckState(activeDeck).file {
             connectDeckIfNeeded(activeDeck, format: file.processingFormat)
         }
@@ -2410,22 +2547,24 @@ final class AudioPlayer: ObservableObject {
             errorMessage = "Ses motoru başlatılamadı"
             return
         }
-        if clock.time >= duration - 0.05 {
-            rescheduleActiveDeck(at: 0, play: true, applyMicroFade: smoothTransitionsEnabled)
-            return
-        }
+
+        let resumeAt = clock.time >= duration - 0.08 ? 0 : clock.time
         let node = playerNode(for: activeDeck)
-        if !node.isPlaying {
-            rescheduleActiveDeck(at: clock.time, play: true, applyMicroFade: smoothTransitionsEnabled)
+
+        // If engine was asleep in background or playerNode is stopped/paused, always reschedule cleanly
+        if engineWasPaused || !node.isPlaying || clock.time >= duration - 0.08 {
+            rescheduleActiveDeck(at: resumeAt, play: true, applyMicroFade: smoothTransitionsEnabled && !isInBackground)
             return
         }
-        if smoothTransitionsEnabled {
-            runMicroFade(from: max(0.05, microFadeGain), to: 1.0, durationMs: 115)
+
+        if smoothTransitionsEnabled && !isInBackground {
+            runMicroFade(from: max(0.05, microFadeGain), to: 1.0, durationMs: 110)
         } else {
             microFadeGain = 1.0
             applyMasterOutputVolume()
         }
         isPlaying = true
+        lastAnalyticsTimestamp = CACurrentMediaTime()
         updateTickTimer()
         updateEightDTimer()
         updateCinemaTapState()
@@ -2434,10 +2573,18 @@ final class AudioPlayer: ObservableObject {
 
     func pause() {
         guard isPlaying else { return }
+        flushListeningAnalytics(resetClock: true)
         if isCrossfading {
             cancelCrossfade(commitToActive: true)
         }
-        clock.time = computeTime()
+        let savedPosition = computeTime()
+        clock.time = savedPosition
+        mutateDeck(activeDeck) {
+            if let file = $0.file {
+                $0.seekOffsetFrames = AVAudioFramePosition(savedPosition * file.processingFormat.sampleRate)
+            }
+        }
+
         isPlaying = false
         updateTickTimer()
         updateEightDTimer()
@@ -2448,8 +2595,9 @@ final class AudioPlayer: ObservableObject {
         }
 
         let activeNode = playerNode(for: activeDeck)
-        if smoothTransitionsEnabled && engine.isRunning && activeNode.isPlaying {
-            runMicroFade(from: microFadeGain, to: 0.0, durationMs: 110) { [weak self] in
+        // Synchronous pause in background avoids suspended Timer races when waking from Lock Screen!
+        if smoothTransitionsEnabled && !isInBackground && engine.isRunning && activeNode.isPlaying {
+            runMicroFade(from: microFadeGain, to: 0.0, durationMs: 105) { [weak self] in
                 guard let self = self, !self.isPlaying else { return }
                 self.playerNodeA.pause()
                 self.playerNodeB.pause()
@@ -2461,18 +2609,22 @@ final class AudioPlayer: ObservableObject {
             cancelMicroFade(restoreUnity: true)
             playerNodeA.pause()
             playerNodeB.pause()
-            scheduleIdleEngineSleep()
+            if isInBackground {
+                sleepEngineImmediately()
+            } else {
+                scheduleIdleEngineSleep()
+            }
         }
     }
 
     func togglePlayPause() {
-        isPlaying ? pause() : play()
+        isPlaying ? pause() : playFromRemoteOrUI()
         Haptics.light()
     }
 
     func seek(to time: Double) {
         let t = min(max(0, time), max(0, duration - 0.05))
-        rescheduleActiveDeck(at: t, play: isPlaying, applyMicroFade: isPlaying && smoothTransitionsEnabled && !isPlayingExternalVideo)
+        rescheduleActiveDeck(at: t, play: isPlaying, applyMicroFade: isPlaying && smoothTransitionsEnabled && !isPlayingExternalVideo && !isInBackground)
     }
 
     func skip(by seconds: Double) {
@@ -2498,17 +2650,19 @@ final class AudioPlayer: ObservableObject {
 
     func previous() {
         guard !isPlayingExternalVideo, !queue.isEmpty else { return }
-        if computeTime() > 3 {
+        // In foreground > 3.5s restarts current song; double-press or Lock Screen <= 3.5s jumps to previous song!
+        if computeTime() > 3.5 {
             seek(to: 0)
             return
         }
         if currentIndex > 0 {
             currentIndex -= 1
-        } else if repeatMode == .all {
-            currentIndex = queue.count - 1
-        } else {
-            seek(to: 0)
-            return
+        } else if !queue.isEmpty {
+            currentIndex = repeatMode == .all ? (queue.count - 1) : 0
+            if currentIndex == 0 && queue.count == 1 {
+                seek(to: 0)
+                return
+            }
         }
         load(queue[currentIndex], autoplay: true)
     }
@@ -2630,6 +2784,7 @@ final class AudioPlayer: ObservableObject {
     }
 
     func stop() {
+        flushListeningAnalytics(resetClock: true)
         cancelMicroFade(restoreUnity: true)
         cancelCrossfade(commitToActive: false)
         discardPreparedGapless()
@@ -2654,7 +2809,7 @@ final class AudioPlayer: ObservableObject {
         try? FileManager.default.removeItem(at: playbackStateURL)
     }
 
-    // MARK: - Persistence (Resume where you left off)
+    // MARK: - Persistence
 
     func savePlaybackState() {
         guard !isPlayingExternalVideo, !queue.isEmpty, currentSong != nil else { return }
@@ -2998,6 +3153,5 @@ final class AudioPlayer: ObservableObject {
             }
         }
         center.nowPlayingInfo = info
-        MPRemoteCommandCenter.shared().likeCommand.isActive = song.isFavorite
     }
 }

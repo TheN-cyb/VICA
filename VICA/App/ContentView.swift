@@ -34,7 +34,7 @@ struct ContentView: View {
                 .tag(UIState.Tab.settings)
         }
         .overlay(alignment: .top) { ToastView() }
-        .sheet(isPresented: $ui.showPlayer) {
+        .fullScreenCover(isPresented: $ui.showPlayer) {
             PlayerView()
                 .environmentObject(library)
                 .environmentObject(player)

@@ -320,6 +320,61 @@ struct CustomEQPreset: Identifiable, Codable, Hashable {
     var createdAt: Date = Date()
 }
 
+/// Real timestamped listening session record powering VICA Monthly & Yearly Recap.
+struct ListeningEvent: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var songID: UUID
+    var title: String
+    var artist: String
+    var album: String
+    var timestamp: Date
+    var seconds: Double
+    var isPlayTrigger: Bool
+}
+
+enum RecapPeriod: String, CaseIterable, Identifiable {
+    case monthly = "Bu Ay"
+    case yearly = "Bu Yıl"
+
+    var id: String { rawValue }
+}
+
+enum SmartMixKind: String, CaseIterable, Identifiable {
+    case dailyMix = "Günlük Mix"
+    case rediscover = "Yeniden Keşfet"
+    case chillFlow = "Gece & Chill"
+    case energyBoost = "Enerji Akışı"
+
+    var id: String { rawValue }
+
+    var subtitle: String {
+        switch self {
+        case .dailyMix: return "Favorilerin ve en çok dinlediğin sanatçılar"
+        case .rediscover: return "Uzun süredir çalmadığın gizli parçalar"
+        case .chillFlow: return "Yumuşak geçişli gece ve odak seçkisi"
+        case .energyBoost: return "En popüler ve yüksek tempolu şarkıların"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .dailyMix: return "sparkles"
+        case .rediscover: return "clock.arrow.circlepath"
+        case .chillFlow: return "moon.stars.fill"
+        case .energyBoost: return "bolt.fill"
+        }
+    }
+
+    var gradientColors: [(Double, Double, Double)] {
+        switch self {
+        case .dailyMix: return [(0.92, 0.24, 0.52), (0.44, 0.18, 0.82)]
+        case .rediscover: return [(0.12, 0.62, 0.78), (0.12, 0.28, 0.68)]
+        case .chillFlow: return [(0.24, 0.20, 0.66), (0.09, 0.10, 0.26)]
+        case .energyBoost: return [(0.96, 0.48, 0.14), (0.86, 0.18, 0.28)]
+        }
+    }
+}
+
 enum ReverbStyle: Int, CaseIterable, Identifiable {
     case room = 0
     case hall = 1

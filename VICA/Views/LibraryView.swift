@@ -46,12 +46,60 @@ enum LibraryCategory: String, CaseIterable, Identifiable {
     }
 }
 
+/// Single-pass O(N) counter so scrolling `LibraryView` never repeatedly sorts/filters arrays.
+private struct FastLibraryCounts {
+    let songs: Int
+    let albums: Int
+    let artists: Int
+    let playlists: Int
+    let folders: Int
+    let favorites: Int
+    let downloads: Int
+
+    init(songsList: [Song], playlistsCount: Int) {
+        songs = songsList.count
+        playlists = playlistsCount
+        var albumSet = Set<String>()
+        var artistSet = Set<String>()
+        var folderSet = Set<String>()
+        var favs = 0
+        var dl = 0
+        for s in songsList {
+            albumSet.insert(s.album)
+            artistSet.insert(s.artist)
+            folderSet.insert(s.folderName)
+            if s.isFavorite { favs += 1 }
+            if s.source == .youtube || s.source == .directURL { dl += 1 }
+        }
+        albums = albumSet.count
+        artists = artistSet.count
+        folders = folderSet.count
+        favorites = favs
+        downloads = dl
+    }
+
+    func label(for category: LibraryCategory) -> String {
+        switch category {
+        case .songs: return "\(songs)"
+        case .albums: return "\(albums)"
+        case .artists: return "\(artists)"
+        case .playlists: return "\(playlists)"
+        case .folders: return "\(folders)"
+        case .favorites: return "\(favorites)"
+        case .youtube: return "\(downloads)"
+        default: return ""
+        }
+    }
+}
+
 struct LibraryView: View {
     @EnvironmentObject var library: LibraryStore
     @EnvironmentObject var player: AudioPlayer
     @EnvironmentObject var ui: UIState
+
     @State private var showImporter = false
     @State private var showHelp = false
+    @State private var showRecap = false
 
     private var importTypes: [UTType] {
         var types: [UTType] = [.audio, .mp3, .mpeg4Audio, .wav, .aiff, .folder]
@@ -61,9 +109,81 @@ struct LibraryView: View {
         return types
     }
 
+    private var timeGreeting: String {
+        let h = Calendar.current.component(.hour, from: Date())
+        switch h {
+        case 5..<12: return "Günaydın"
+        case 12..<18: return "İyi günler"
+        case 18..<23: return "İyi akşamlar"
+        default: return "İyi geceler"
+        }
+    }
+
+    private let bentoColumns = [
+        GridItem(.flexible(), spacing: 10),
+        GridItem(.flexible(), spacing: 10)
+    ]
+
     var body: some View {
+        let counts = FastLibraryCounts(songsList: library.songs, playlistsCount: library.playlists.count)
+
         NavigationView {
             List {
+                // 1. Editorial Bento Quick-Action Grid (Spotify-inspired, clean & authentic)
+                Section {
+                    LazyVGrid(columns: bentoColumns, spacing: 10) {
+                        BentoTileButton(
+                            title: "Ses Özeti",
+                            subtitle: "Aylık & Yıllık",
+                            icon: "chart.bar.fill",
+                            colors: [Color(red: 0.48, green: 0.16, blue: 0.68), Color(red: 0.86, green: 0.20, blue: 0.48)]
+                        ) {
+                            Haptics.light()
+                            showRecap = true
+                        }
+
+                        BentoTileButton(
+                            title: "Sinema İzle",
+                            subtitle: "MP4 / MOV + DSP",
+                            icon: "film.fill",
+                            colors: [Color(red: 0.88, green: 0.38, blue: 0.14), Color(red: 0.62, green: 0.14, blue: 0.28)]
+                        ) {
+                            Haptics.light()
+                            ui.requestVideoPicker()
+                        }
+
+                        BentoTileButton(
+                            title: "Karışık Çal",
+                            subtitle: "\(counts.songs) şarkı",
+                            icon: "shuffle",
+                            colors: [Color(red: 0.12, green: 0.48, blue: 0.78), Color(red: 0.14, green: 0.26, blue: 0.58)]
+                        ) {
+                            guard !library.songs.isEmpty else {
+                                library.showToast("Önce kütüphaneye müzik ekle")
+                                return
+                            }
+                            player.shufflePlay(library.songs)
+                        }
+
+                        BentoTileButton(
+                            title: "Derin 8D",
+                            subtitle: player.isEightDEffectivelyActive ? "Aktif • Kapat" : "Tek Dokunuş",
+                            icon: "headphones",
+                            colors: player.isEightDEffectivelyActive
+                                ? [Color(red: 0.14, green: 0.68, blue: 0.48), Color(red: 0.08, green: 0.42, blue: 0.36)]
+                                : [Color(red: 0.20, green: 0.22, blue: 0.30), Color(red: 0.12, green: 0.13, blue: 0.18)]
+                        ) {
+                            if player.isEightDEffectivelyActive {
+                                player.applyListeningProfile(.musicHiFi)
+                            } else {
+                                player.applyListeningProfile(.deep8D)
+                            }
+                        }
+                    }
+                    .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                    .listRowBackground(Color.clear)
+                }
+
                 if library.songs.isEmpty {
                     Section {
                         EmptyStateView(icon: "music.note.list",
@@ -72,81 +192,76 @@ struct LibraryView: View {
                         Button { showImporter = true } label: {
                             Label("Dosyalardan Müzik Ekle", systemImage: "folder.badge.plus")
                         }
-                        Button { ui.requestVideoPicker() } label: {
-                            Label("Film / Video Aç (Sinema Modu)", systemImage: "film.fill")
-                        }
                         Button { ui.selectedTab = .youtube } label: {
                             Label("YouTube'dan İndir", systemImage: "play.rectangle.fill")
                         }
                     }
                 }
 
-                // Cinema Video Player Quick Launch Card
-                Section {
-                    Button {
-                        ui.requestVideoPicker()
-                    } label: {
-                        HStack(spacing: 14) {
-                            Image(systemName: "film.fill")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundColor(.white)
-                                .frame(width: 32, height: 32)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .fill(LinearGradient(colors: [.orange, .pink], startPoint: .topLeading, endPoint: .bottomTrailing))
-                                )
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Film / Video Aç (Sinema Modu)")
-                                    .font(.body.weight(.semibold))
-                                    .foregroundColor(.primary)
-                                Text("MP4 / MOV videoları sahneye duyarlı Sinema DSP & 8D ile izle")
-                                    .font(.caption2)
-                                    .foregroundColor(.secondary)
-                                    .lineLimit(1)
+                // 2. Made For You — Dynamic Spotify-Style Smart Mixes
+                if library.songs.count >= 3 {
+                    Section(header: Text("Senin İçin Derlendi").font(.headline).foregroundColor(.primary).textCase(nil)) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 12) {
+                                ForEach(SmartMixKind.allCases) { mix in
+                                    SmartMixCard(mix: mix) {
+                                        let tracks = library.smartMix(mix)
+                                        guard !tracks.isEmpty else { return }
+                                        player.play(songs: tracks, startAt: 0)
+                                        Haptics.medium()
+                                        library.showToast("\(mix.rawValue) başlatıldı (\(tracks.count) şarkı)")
+                                    }
+                                }
                             }
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundColor(.secondary)
+                            .padding(.vertical, 4)
                         }
-                        .padding(.vertical, 2)
+                        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 6, trailing: 16))
                     }
                 }
 
-                Section {
+                // 3. Library Categories
+                Section(header: Text("Koleksiyon").font(.headline).foregroundColor(.primary).textCase(nil)) {
                     ForEach(LibraryCategory.allCases) { category in
                         NavigationLink(destination: destination(for: category)) {
                             HStack(spacing: 14) {
                                 Image(systemName: category.icon)
-                                    .font(.system(size: 15, weight: .semibold))
+                                    .font(.system(size: 14, weight: .semibold))
                                     .foregroundColor(.white)
                                     .frame(width: 30, height: 30)
-                                    .background(RoundedRectangle(cornerRadius: 7).fill(category.color))
+                                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(category.color))
                                 Text(category.rawValue)
+                                    .font(.body.weight(.medium))
                                 Spacer()
-                                Text(count(for: category))
+                                Text(counts.label(for: category))
                                     .foregroundColor(.secondary)
-                                    .font(.subheadline)
+                                    .font(.subheadline.monospacedDigit())
                             }
                         }
                     }
                 }
 
-                if !library.recentlyAdded.isEmpty {
+                // 4. Recently Added Shelf
+                let recent = library.recentlyAdded
+                if !recent.isEmpty {
                     Section(header: Text("Son Eklenenler").font(.headline).foregroundColor(.primary).textCase(nil)) {
                         ScrollView(.horizontal, showsIndicators: false) {
                             LazyHStack(spacing: 14) {
-                                ForEach(Array(library.recentlyAdded.prefix(15))) { song in
+                                ForEach(Array(recent.prefix(14))) { song in
                                     Button {
-                                        player.play(song: song, in: library.recentlyAdded)
+                                        player.play(song: song, in: recent)
                                     } label: {
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            ArtworkView(fileName: song.artworkFile, size: 130, cornerRadius: 10, seed: song.title)
-                                                .shadow(color: .black.opacity(0.25), radius: 4, y: 2)
-                                            Text(song.title).font(.subheadline.weight(.medium)).lineLimit(1)
-                                            Text(song.artist).font(.caption).foregroundColor(.secondary).lineLimit(1)
+                                        VStack(alignment: .leading, spacing: 5) {
+                                            ArtworkView(fileName: song.artworkFile, size: 126, cornerRadius: 12, seed: song.title)
+                                                .shadow(color: .black.opacity(0.22), radius: 5, y: 3)
+                                            Text(song.title)
+                                                .font(.subheadline.weight(.semibold))
+                                                .lineLimit(1)
+                                            Text(song.artist)
+                                                .font(.caption)
+                                                .foregroundColor(.secondary)
+                                                .lineLimit(1)
                                         }
-                                        .frame(width: 130)
+                                        .frame(width: 126)
                                     }
                                     .buttonStyle(.plain)
                                     .contextMenu { SongMenuItems(song: song) }
@@ -158,10 +273,12 @@ struct LibraryView: View {
                     }
                 }
 
-                if !library.mostPlayed.isEmpty {
-                    Section(header: Text("En Sevdiklerin").font(.headline).foregroundColor(.primary).textCase(nil)) {
-                        ForEach(Array(library.mostPlayed.prefix(5))) { song in
-                            Button { player.play(song: song, in: library.mostPlayed) } label: {
+                // 5. Top Heavy Rotation
+                let topSongs = library.mostPlayed
+                if !topSongs.isEmpty {
+                    Section(header: Text("En Çok Dinlediklerin").font(.headline).foregroundColor(.primary).textCase(nil)) {
+                        ForEach(Array(topSongs.prefix(5))) { song in
+                            Button { player.play(song: song, in: topSongs) } label: {
                                 SongRow(song: song)
                             }
                             .buttonStyle(.plain)
@@ -171,17 +288,29 @@ struct LibraryView: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("Kütüphane")
+            .navigationTitle(timeGreeting)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Menu {
-                        Button { showImporter = true } label: { Label("Dosyalardan Müzik Ekle", systemImage: "doc.badge.plus") }
-                        Button { ui.requestVideoPicker() } label: { Label("Film / Video Aç (Sinema Modu)", systemImage: "film.fill") }
-                        Button { library.scanDocuments(silent: false) } label: { Label("VICA Klasörünü Tara", systemImage: "arrow.clockwise") }
-                        Button { ui.selectedTab = .youtube } label: { Label("YouTube'dan İndir", systemImage: "play.rectangle") }
-                        Button { showHelp = true } label: { Label("Müzik Nasıl Eklenir?", systemImage: "questionmark.circle") }
-                    } label: {
-                        Image(systemName: "plus.circle.fill").font(.title3)
+                    HStack(spacing: 12) {
+                        Button {
+                            showRecap = true
+                        } label: {
+                            Image(systemName: "chart.bar.xaxis")
+                                .font(.body.weight(.semibold))
+                        }
+
+                        Menu {
+                            Button { showImporter = true } label: { Label("Dosyalardan Müzik Ekle", systemImage: "doc.badge.plus") }
+                            Button { ui.requestVideoPicker() } label: { Label("Film / Video Aç (Sinema Modu)", systemImage: "film.fill") }
+                            Button { showRecap = true } label: { Label("Aylık & Yıllık Ses Özeti", systemImage: "chart.bar.fill") }
+                            Divider()
+                            Button { library.scanDocuments(silent: false) } label: { Label("VICA Klasörünü Tara", systemImage: "arrow.clockwise") }
+                            Button { ui.selectedTab = .youtube } label: { Label("YouTube'dan İndir", systemImage: "play.rectangle") }
+                            Button { showHelp = true } label: { Label("Müzik Nasıl Eklenir?", systemImage: "questionmark.circle") }
+                        } label: {
+                            Image(systemName: "plus.circle.fill")
+                                .font(.title3)
+                        }
                     }
                 }
                 ToolbarItem(placement: .navigationBarLeading) {
@@ -196,26 +325,19 @@ struct LibraryView: View {
                     library.importFiles(urls)
                 }
             }
+            .sheet(isPresented: $showRecap) {
+                RecapView()
+                    .environmentObject(library)
+                    .environmentObject(player)
+                    .themed()
+            }
             .alert("Müzik Nasıl Eklenir?", isPresented: $showHelp) {
                 Button("Tamam", role: .cancel) {}
             } message: {
-                Text("1) + → Dosyalardan Müzik Ekle ile iCloud/telefondaki MP3, M4A, WAV, FLAC dosyalarını veya klasörleri seç.\n\n2) Film / Video Aç (Sinema Modu) ile telefonundaki MP4/MOV filmleri sahneye duyarlı Sinema DSP ile izle.\n\n3) Dosyalar uygulaması → iPhone'umda → VICA klasörüne müzik at, sonra listeyi aşağı çek.\n\n4) Bilgisayardan: iTunes/Finder → Dosya Paylaşımı → VICA.\n\n5) YouTube sekmesinden şarkı açıp İndir'e bas veya Oto İndir'i aç.")
+                Text("1) + → Dosyalardan Müzik Ekle ile iCloud/telefondaki MP3, M4A, WAV, FLAC dosyalarını veya klasörleri seç.\n\n2) Sinema İzle ile telefonundaki MP4/MOV filmleri sahneye duyarlı Sinema DSP ile akıcı 60 FPS izle.\n\n3) Dosyalar uygulaması → iPhone'umda → VICA klasörüne müzik at, sonra listeyi aşağı çek.\n\n4) Bilgisayardan: iTunes/Finder → Dosya Paylaşımı → VICA.\n\n5) YouTube sekmesinden şarkı açıp İndir'e bas veya Oto İndir'i aç.")
             }
         }
         .navigationViewStyle(.stack)
-    }
-
-    private func count(for category: LibraryCategory) -> String {
-        switch category {
-        case .songs: return "\(library.songs.count)"
-        case .albums: return "\(Set(library.songs.map { $0.album }).count)"
-        case .artists: return "\(Set(library.songs.map { $0.artist }).count)"
-        case .playlists: return "\(library.playlists.count)"
-        case .folders: return "\(library.folders.count)"
-        case .favorites: return "\(library.songs.filter { $0.isFavorite }.count)"
-        case .youtube: return "\(library.downloadedFromYouTube.count)"
-        default: return ""
-        }
     }
 
     @ViewBuilder
@@ -244,6 +366,113 @@ struct LibraryView: View {
             SongListView(title: "İndirilenler", allowSort: true,
                          emptyMessage: "YouTube veya ses bağlantısı ile indirdiğin şarkılar burada görünür.") { $0.downloadedFromYouTube }
         }
+    }
+}
+
+// MARK: - Editorial Bento & Smart Mix Cards
+
+private struct BentoTileButton: View {
+    let title: String
+    let subtitle: String
+    let icon: String
+    let colors: [Color]
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundColor(.white)
+                    .frame(width: 34, height: 34)
+                    .background(Circle().fill(Color.white.opacity(0.18)))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(.white.opacity(0.78))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 11)
+            .background(
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .fill(LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 15, style: .continuous)
+                            .stroke(Color.white.opacity(0.14), lineWidth: 0.8)
+                    )
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct SmartMixCard: View {
+    let mix: SmartMixKind
+    let action: () -> Void
+
+    var body: some View {
+        let c1 = mix.gradientColors[0]
+        let c2 = mix.gradientColors[1]
+
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Image(systemName: mix.icon)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundColor(.white)
+                        .frame(width: 30, height: 30)
+                        .background(Circle().fill(Color.white.opacity(0.18)))
+                    Spacer()
+                    Image(systemName: "play.circle.fill")
+                        .font(.title3)
+                        .foregroundColor(.white.opacity(0.92))
+                }
+
+                Spacer(minLength: 4)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(mix.rawValue)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                    Text(mix.subtitle)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(.white.opacity(0.80))
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
+            }
+            .padding(13)
+            .frame(width: 152, height: 118, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color(red: c1.0, green: c1.1, blue: c1.2),
+                                Color(red: c2.0, green: c2.1, blue: c2.2)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(Color.white.opacity(0.15), lineWidth: 0.8)
+                    )
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 

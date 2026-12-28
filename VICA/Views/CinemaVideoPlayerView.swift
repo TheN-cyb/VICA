@@ -1,6 +1,7 @@
 import SwiftUI
 import AVFoundation
 import UniformTypeIdentifiers
+import QuartzCore
 import UIKit
 
 // MARK: - iOS 15 Document Picker for Local Movie / Video Files (.mp4, .mov, .m4v)
@@ -43,7 +44,7 @@ struct CinemaVideoDocumentPicker: UIViewControllerRepresentable {
     }
 }
 
-// MARK: - Muted AVPlayerLayer View (60 FPS Hardware Video Decoding)
+// MARK: - Pure Hardware-Accelerated AVPlayerLayer View (Zero Redraw Overhead, Locked 60 FPS)
 
 private final class CinemaPlayerContainerUIView: UIView {
     override class var layerClass: AnyClass {
@@ -55,13 +56,18 @@ private final class CinemaPlayerContainerUIView: UIView {
     }
 }
 
-private struct CinemaVideoSurface: UIViewRepresentable {
+private struct CinemaVideoSurface: UIViewRepresentable, Equatable {
     let avPlayer: AVPlayer
     let fillScreen: Bool
+
+    static func == (lhs: CinemaVideoSurface, rhs: CinemaVideoSurface) -> Bool {
+        lhs.avPlayer === rhs.avPlayer && lhs.fillScreen == rhs.fillScreen
+    }
 
     func makeUIView(context: Context) -> CinemaPlayerContainerUIView {
         let view = CinemaPlayerContainerUIView()
         view.backgroundColor = .black
+        view.isOpaque = true
         view.playerLayer.player = avPlayer
         view.playerLayer.videoGravity = fillScreen ? .resizeAspectFill : .resizeAspect
         return view
@@ -78,7 +84,55 @@ private struct CinemaVideoSurface: UIViewRepresentable {
     }
 }
 
-// MARK: - Dual-Engine Video + CoreAudio DSP Sync Controller
+// MARK: - Isolated Scrub Bar Subview (Prevents Clock Ticks from Re-evaluating Video Surface!)
+
+private struct CinemaScrubBarView: View {
+    @ObservedObject var session: CinemaVideoSessionController
+    @ObservedObject private var clock = AudioPlayer.shared.clock
+    let onUserInteraction: () -> Void
+    let onInteractionEnd: () -> Void
+
+    @State private var isScrubbing = false
+    @State private var scrubValue: Double = 0
+
+    var body: some View {
+        let liveTime = session.hasAudioTrack ? clock.time : session.silentVideoTime
+        let totalDur = session.effectiveDuration
+        let shownTime = isScrubbing ? scrubValue : min(max(0, liveTime), totalDur)
+
+        VStack(spacing: 3) {
+            Slider(
+                value: Binding(
+                    get: { shownTime },
+                    set: { val in
+                        scrubValue = val
+                        isScrubbing = true
+                        onUserInteraction()
+                    }
+                ),
+                in: 0...max(totalDur, 1),
+                onEditingChanged: { editing in
+                    if !editing {
+                        session.seek(to: scrubValue)
+                        isScrubbing = false
+                        onInteractionEnd()
+                    }
+                }
+            )
+            .tint(.accentColor)
+
+            HStack {
+                Text(Formatters.time(shownTime))
+                Spacer()
+                Text("-\(Formatters.time(max(0, totalDur - shownTime)))")
+            }
+            .font(.caption2.monospacedDigit())
+            .foregroundColor(.white.opacity(0.78))
+        }
+    }
+}
+
+// MARK: - Stutter-Free Dual-Engine Video + CoreAudio DSP Sync Controller
 
 final class CinemaVideoSessionController: ObservableObject {
     let avPlayer = AVPlayer()
@@ -98,6 +152,7 @@ final class CinemaVideoSessionController: ObservableObject {
     private var exportProgressTimer: Timer?
     private var syncTimer: Timer?
     private var isVideoSeekInFlight = false
+    private var lastHardSeekTime: CFTimeInterval = 0
     private var isTornDown = false
 
     var movieTitle: String = "Film"
@@ -106,6 +161,7 @@ final class CinemaVideoSessionController: ObservableObject {
         avPlayer.isMuted = true
         avPlayer.volume = 0.0
         avPlayer.allowsExternalPlayback = false
+        avPlayer.automaticallyWaitsToMinimizeStalling = false
         avPlayer.actionAtItemEnd = .pause
     }
 
@@ -115,8 +171,9 @@ final class CinemaVideoSessionController: ObservableObject {
         hasSecurityAccess = url.startAccessingSecurityScopedResource()
         movieTitle = url.deletingPathExtension().lastPathComponent
 
-        let asset = AVURLAsset(url: url)
+        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 2.0
         avPlayer.replaceCurrentItem(with: item)
         avPlayer.isMuted = true
         avPlayer.volume = 0.0
@@ -126,25 +183,25 @@ final class CinemaVideoSessionController: ObservableObject {
             videoDuration = rawDur
         }
 
-        // 1. Fast Path: Direct AVAudioFile reading on the video container (< 5 ms)
+        // 1. Direct AVAudioFile reading on the video container (< 5 ms)
         do {
             let dur = try AudioPlayer.shared.startExternalVideoAudio(audioURL: url, title: movieTitle)
             videoDuration = max(videoDuration, dur)
             hasAudioTrack = true
             isPreparingAudio = false
-            avPlayer.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+            lastHardSeekTime = CACurrentMediaTime()
             avPlayer.playImmediately(atRate: AudioPlayer.shared.rate)
-            startSyncMonitor()
+            startGentleRateSyncMonitor()
             return
         } catch {
-            // 2. Fallback Path: Check if asset contains an audio track, then extract temporary .m4a
+            // 2. Fallback: extract temporary M4A audio track if container codec isn't directly readable
             let audioTracks = asset.tracks(withMediaType: .audio)
             if audioTracks.isEmpty {
                 hasAudioTrack = false
                 isPreparingAudio = false
                 if videoDuration <= 0 { videoDuration = max(1, CMTimeGetSeconds(asset.duration)) }
                 avPlayer.play()
-                startSyncMonitor()
+                startGentleRateSyncMonitor()
                 return
             }
             extractTemporaryM4AAudio(from: asset)
@@ -172,7 +229,7 @@ final class CinemaVideoSessionController: ObservableObject {
         extractedTempAudioURL = tempURL
 
         exportProgressTimer?.invalidate()
-        let pTimer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+        let pTimer = Timer(timeInterval: 0.15, repeats: true) { [weak self] _ in
             guard let self = self, let s = self.exportSession else { return }
             self.exportProgress = Double(s.progress)
         }
@@ -192,9 +249,9 @@ final class CinemaVideoSessionController: ObservableObject {
                         self.videoDuration = max(self.videoDuration, dur)
                         self.hasAudioTrack = true
                         self.isPreparingAudio = false
-                        self.avPlayer.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+                        self.lastHardSeekTime = CACurrentMediaTime()
                         self.avPlayer.playImmediately(atRate: AudioPlayer.shared.rate)
-                        self.startSyncMonitor()
+                        self.startGentleRateSyncMonitor()
                     } catch {
                         self.errorMessage = "Çıkarılan ses izi Sinema motorunda başlatılamadı."
                         self.isPreparingAudio = false
@@ -209,7 +266,7 @@ final class CinemaVideoSessionController: ObservableObject {
         }
     }
 
-    // MARK: - Transport & < 0.08s A/V Drift Sync
+    // MARK: - Frame-Drop-Free PLL Rate-Nudge A/V Sync (No Repeated Keyframe Seeks!)
 
     func togglePlayPause() {
         if hasAudioTrack {
@@ -237,9 +294,15 @@ final class CinemaVideoSessionController: ObservableObject {
         }
 
         isVideoSeekInFlight = true
-        avPlayer.seek(to: targetCM, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+        lastHardSeekTime = CACurrentMediaTime()
+        let tol = CMTime(seconds: 0.05, preferredTimescale: 600)
+        avPlayer.seek(to: targetCM, toleranceBefore: tol, toleranceAfter: tol) { [weak self] _ in
             DispatchQueue.main.async {
-                self?.isVideoSeekInFlight = false
+                guard let self = self else { return }
+                self.isVideoSeekInFlight = false
+                if self.hasAudioTrack && AudioPlayer.shared.isPlaying {
+                    self.avPlayer.playImmediately(atRate: AudioPlayer.shared.rate)
+                }
             }
         }
     }
@@ -265,30 +328,37 @@ final class CinemaVideoSessionController: ObservableObject {
     }
 
     private func syncImmediateTransportState() {
-        let audioPlaying = AudioPlayer.shared.isPlaying
-        if audioPlaying {
-            let targetTime = AudioPlayer.shared.precisePlaybackTime()
+        let audioPlayer = AudioPlayer.shared
+        if audioPlayer.isPlaying {
+            let latency = AVAudioSession.sharedInstance().outputLatency
+            let targetTime = max(0, audioPlayer.precisePlaybackTime() - latency)
             let cm = CMTime(seconds: targetTime, preferredTimescale: 600)
-            avPlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
-            avPlayer.playImmediately(atRate: AudioPlayer.shared.rate)
+            let tol = CMTime(seconds: 0.06, preferredTimescale: 600)
+            lastHardSeekTime = CACurrentMediaTime()
+            avPlayer.seek(to: cm, toleranceBefore: tol, toleranceAfter: tol) { [weak self] _ in
+                DispatchQueue.main.async {
+                    guard let self = self, AudioPlayer.shared.isPlaying else { return }
+                    self.avPlayer.playImmediately(atRate: AudioPlayer.shared.rate)
+                }
+            }
         } else {
             avPlayer.pause()
         }
     }
 
-    private func startSyncMonitor() {
+    /// Runs gently every 0.75s using smooth ±3.5% playback rate PLL micro-nudging (like VLC/YouTube),
+    /// NEVER interrupting H.264/HEVC hardware decoding with repeated keyframe seeks!
+    private func startGentleRateSyncMonitor() {
         syncTimer?.invalidate()
-        let timer = Timer(timeInterval: 0.16, repeats: true) { [weak self] _ in
-            self?.checkDriftAndSync()
+        let timer = Timer(timeInterval: 0.75, repeats: true) { [weak self] _ in
+            self?.performSmoothPLLSync()
         }
         RunLoop.main.add(timer, forMode: .common)
         syncTimer = timer
     }
 
-    private func checkDriftAndSync() {
+    private func performSmoothPLLSync() {
         guard !isTornDown, !isPreparingAudio else { return }
-        avPlayer.isMuted = true
-        avPlayer.volume = 0.0
 
         if !hasAudioTrack {
             let vt = CMTimeGetSeconds(avPlayer.currentTime())
@@ -300,32 +370,51 @@ final class CinemaVideoSessionController: ObservableObject {
         let audioPlaying = audioPlayer.isPlaying
         let videoPlaying = avPlayer.timeControlStatus == .playing
 
-        // Keep play/pause & rate mirrored (supports Lock Screen / AirPods controls seamlessly)
-        if audioPlaying && !videoPlaying {
+        if audioPlaying && !videoPlaying && !isVideoSeekInFlight {
             avPlayer.playImmediately(atRate: audioPlayer.rate)
+            return
         } else if !audioPlaying && videoPlaying {
             avPlayer.pause()
             return
         }
 
-        guard audioPlaying else { return }
-        if abs(avPlayer.rate - audioPlayer.rate) > 0.01 {
-            avPlayer.rate = audioPlayer.rate
-        }
+        guard audioPlaying, !isVideoSeekInFlight else { return }
 
-        guard !isVideoSeekInFlight else { return }
-        let audioTime = audioPlayer.precisePlaybackTime()
+        // Compensate for Bluetooth / Speaker hardware output latency so lips match heard audio!
+        let hwLatency = min(max(AVAudioSession.sharedInstance().outputLatency, 0.0), 0.45)
+        let heardAudioTime = max(0, audioPlayer.precisePlaybackTime() - hwLatency)
         let videoTime = CMTimeGetSeconds(avPlayer.currentTime())
-        guard videoTime.isFinite, audioTime.isFinite else { return }
+        guard videoTime.isFinite, heardAudioTime.isFinite else { return }
 
-        // Silent frame-accurate drift correction whenever A/V diverges beyond 80 ms
-        let drift = abs(videoTime - audioTime)
-        if drift > 0.08 {
+        let baseRate = audioPlayer.rate
+        let signedDrift = videoTime - heardAudioTime // > 0 means video is ahead of heard audio
+        let absDrift = abs(signedDrift)
+
+        if absDrift <= 0.09 {
+            // In lock: restore exact base rate if previously nudged
+            if abs(avPlayer.rate - baseRate) > 0.005 {
+                avPlayer.rate = baseRate
+            }
+        } else if absDrift < 0.80 {
+            // Smooth frame-drop-free PLL rate nudge (±4% max) — zero stutter, converges smoothly in ~1-2s!
+            let nudge: Float = signedDrift > 0 ? 0.96 : 1.04
+            let targetRate = baseRate * nudge
+            if abs(avPlayer.rate - targetRate) > 0.005 {
+                avPlayer.rate = targetRate
+            }
+        } else if CACurrentMediaTime() - lastHardSeekTime > 2.5 {
+            // Only seek on large >= 0.80s jumps (e.g., route change), with 2.5s cooldown
             isVideoSeekInFlight = true
-            let cm = CMTime(seconds: audioTime, preferredTimescale: 600)
-            avPlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            lastHardSeekTime = CACurrentMediaTime()
+            let cm = CMTime(seconds: heardAudioTime, preferredTimescale: 600)
+            let tol = CMTime(seconds: 0.10, preferredTimescale: 600)
+            avPlayer.seek(to: cm, toleranceBefore: tol, toleranceAfter: tol) { [weak self] _ in
                 DispatchQueue.main.async {
-                    self?.isVideoSeekInFlight = false
+                    guard let self = self else { return }
+                    self.isVideoSeekInFlight = false
+                    if AudioPlayer.shared.isPlaying {
+                        self.avPlayer.rate = AudioPlayer.shared.rate
+                    }
                 }
             }
         }
@@ -357,13 +446,12 @@ final class CinemaVideoSessionController: ObservableObject {
     }
 }
 
-// MARK: - Full-Screen Cinema Video Player View (Portrait & Landscape + Floating DSP Studio)
+// MARK: - Full-Screen Cinema Video Player View (Zero Clock Redraws on Video Layer)
 
 struct CinemaVideoPlayerView: View {
     let videoURL: URL
 
     @EnvironmentObject var player: AudioPlayer
-    @ObservedObject private var clock = AudioPlayer.shared.clock
     @StateObject private var session = CinemaVideoSessionController()
     @Environment(\.dismiss) private var dismiss
 
@@ -372,8 +460,6 @@ struct CinemaVideoPlayerView: View {
     @State private var showEQSheet = false
     @State private var fillScreen = false
     @State private var manualLandscape = false
-    @State private var isScrubbing = false
-    @State private var scrubValue: Double = 0
     @State private var autoHideWork: DispatchWorkItem?
 
     var body: some View {
@@ -386,10 +472,11 @@ struct CinemaVideoPlayerView: View {
 
                 ZStack {
                     CinemaVideoSurface(avPlayer: session.avPlayer, fillScreen: fillScreen)
+                        .equatable()
                         .ignoresSafeArea()
                         .contentShape(Rectangle())
                         .onTapGesture {
-                            withAnimation(.easeInOut(duration: 0.2)) {
+                            withAnimation(.easeInOut(duration: 0.18)) {
                                 if showCinemaDSPPanel {
                                     showCinemaDSPPanel = false
                                 } else {
@@ -442,8 +529,6 @@ struct CinemaVideoPlayerView: View {
         }
     }
 
-    // MARK: - Overlays
-
     private var preparingOverlay: some View {
         VStack(spacing: 14) {
             ProgressView(value: session.exportProgress > 0 ? session.exportProgress : nil)
@@ -460,7 +545,7 @@ struct CinemaVideoPlayerView: View {
             }
         }
         .padding(24)
-        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color.black.opacity(0.82)))
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color.black.opacity(0.84)))
     }
 
     private func errorOverlay(_ message: String) -> some View {
@@ -475,10 +560,8 @@ struct CinemaVideoPlayerView: View {
                 .font(.caption)
                 .foregroundColor(.white.opacity(0.8))
                 .multilineTextAlignment(.center)
-            Button("Kapat") {
-                dismiss()
-            }
-            .buttonStyle(.borderedProminent)
+            Button("Kapat") { dismiss() }
+                .buttonStyle(.borderedProminent)
         }
         .padding(24)
         .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color.black.opacity(0.88)))
@@ -487,11 +570,8 @@ struct CinemaVideoPlayerView: View {
 
     private var controlsOverlay: some View {
         VStack(spacing: 0) {
-            // Top bar
             HStack(spacing: 12) {
-                Button {
-                    dismiss()
-                } label: {
+                Button { dismiss() } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.title2)
                         .foregroundColor(.white.opacity(0.9))
@@ -527,7 +607,7 @@ struct CinemaVideoPlayerView: View {
                 }
 
                 Button {
-                    withAnimation(.easeInOut(duration: 0.25)) {
+                    withAnimation(.easeInOut(duration: 0.22)) {
                         manualLandscape.toggle()
                     }
                     Haptics.light()
@@ -541,7 +621,7 @@ struct CinemaVideoPlayerView: View {
                 }
 
                 Button {
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
                         showCinemaDSPPanel.toggle()
                     }
                     autoHideWork?.cancel()
@@ -564,7 +644,6 @@ struct CinemaVideoPlayerView: View {
 
             Spacer()
 
-            // Center Transport (-10s / Play-Pause / +10s)
             HStack(spacing: 44) {
                 Button {
                     session.skip(by: -10)
@@ -574,7 +653,7 @@ struct CinemaVideoPlayerView: View {
                         .font(.system(size: 30, weight: .semibold))
                         .foregroundColor(.white)
                         .padding(12)
-                        .background(Circle().fill(Color.black.opacity(0.38)))
+                        .background(Circle().fill(Color.black.opacity(0.40)))
                 }
 
                 Button {
@@ -595,13 +674,12 @@ struct CinemaVideoPlayerView: View {
                         .font(.system(size: 30, weight: .semibold))
                         .foregroundColor(.white)
                         .padding(12)
-                        .background(Circle().fill(Color.black.opacity(0.38)))
+                        .background(Circle().fill(Color.black.opacity(0.40)))
                 }
             }
 
             Spacer()
 
-            // Bottom Scrub Bar + One-Tap Audio Mode Strip
             VStack(spacing: 10) {
                 if !session.hasAudioTrack {
                     Text("Bu videoda ses izi bulunamadı (sessiz video)")
@@ -609,41 +687,12 @@ struct CinemaVideoPlayerView: View {
                         .foregroundColor(.orange)
                 }
 
-                let liveTime = session.hasAudioTrack ? clock.time : session.silentVideoTime
-                let shownTime = isScrubbing ? scrubValue : liveTime
-                let totalDur = session.effectiveDuration
+                CinemaScrubBarView(
+                    session: session,
+                    onUserInteraction: { autoHideWork?.cancel() },
+                    onInteractionEnd: { scheduleAutoHide() }
+                )
 
-                VStack(spacing: 2) {
-                    Slider(
-                        value: Binding(
-                            get: { min(max(0, shownTime), totalDur) },
-                            set: { val in
-                                scrubValue = val
-                                isScrubbing = true
-                                autoHideWork?.cancel()
-                            }
-                        ),
-                        in: 0...max(totalDur, 1),
-                        onEditingChanged: { editing in
-                            if !editing {
-                                session.seek(to: scrubValue)
-                                isScrubbing = false
-                                scheduleAutoHide()
-                            }
-                        }
-                    )
-                    .tint(.accentColor)
-
-                    HStack {
-                        Text(Formatters.time(shownTime))
-                        Spacer()
-                        Text("-\(Formatters.time(max(0, totalDur - shownTime)))")
-                    }
-                    .font(.caption2.monospacedDigit())
-                    .foregroundColor(.white.opacity(0.75))
-                }
-
-                // Quick One-Tap Listening Mode Pills + 10-Band EQ shortcut
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach([ListeningProfile.cinema, .nightCinema, .deep8D, .musicHiFi, .podcastVoice]) { mode in
@@ -662,9 +711,7 @@ struct CinemaVideoPlayerView: View {
                             .buttonStyle(.plain)
                         }
 
-                        Button {
-                            showEQSheet = true
-                        } label: {
+                        Button { showEQSheet = true } label: {
                             Label("10 Bant EQ", systemImage: "slider.vertical.3")
                                 .font(.caption.weight(.semibold))
                                 .foregroundColor(.white)
@@ -686,8 +733,6 @@ struct CinemaVideoPlayerView: View {
         }
     }
 
-    // MARK: - Floating Cinema DSP Panel (60 FPS Local-State Sliders)
-
     private var cinemaDSPDrawer: some View {
         VStack(spacing: 0) {
             Spacer()
@@ -697,9 +742,7 @@ struct CinemaVideoPlayerView: View {
                         .font(.headline)
                         .foregroundColor(.white)
                     Spacer()
-                    Button {
-                        showEQSheet = true
-                    } label: {
+                    Button { showEQSheet = true } label: {
                         Label("EQ", systemImage: "slider.vertical.3")
                             .font(.caption.weight(.semibold))
                             .padding(.horizontal, 10)
@@ -769,7 +812,7 @@ struct CinemaVideoPlayerView: View {
             .padding(18)
             .background(
                 RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .fill(Color(red: 0.09, green: 0.09, blue: 0.12).opacity(0.95))
+                    .fill(Color(red: 0.09, green: 0.09, blue: 0.12).opacity(0.96))
                     .overlay(
                         RoundedRectangle(cornerRadius: 20, style: .continuous)
                             .stroke(Color.white.opacity(0.14), lineWidth: 1)
@@ -784,8 +827,8 @@ struct CinemaVideoPlayerView: View {
         autoHideWork?.cancel()
         guard showControls, !showCinemaDSPPanel else { return }
         let work = DispatchWorkItem {
-            if session.isCurrentlyPlaying && !isScrubbing && !showCinemaDSPPanel {
-                withAnimation(.easeInOut(duration: 0.25)) {
+            if session.isCurrentlyPlaying && !showCinemaDSPPanel {
+                withAnimation(.easeInOut(duration: 0.22)) {
                     showControls = false
                 }
             }

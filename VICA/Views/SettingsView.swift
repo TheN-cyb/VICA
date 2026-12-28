@@ -14,6 +14,7 @@ struct SettingsView: View {
 
     @State private var showEQ = false
     @State private var showEffects = false
+    @State private var showRecap = false
     @State private var showResetConfirm = false
     @State private var musicSize: Int64 = 0
     @State private var cacheSize: Int64 = 0
@@ -243,7 +244,20 @@ struct SettingsView: View {
                 }
 
                 // MARK: - İstatistikler ve Depolama
-                Section(header: Text("İstatistikler ve Depolama")) {
+                Section(header: Text("Ses Özeti, İstatistikler ve Depolama")) {
+                    Button {
+                        showRecap = true
+                    } label: {
+                        HStack {
+                            Label("Aylık & Yıllık Ses Özeti (VICA Wrapped)", systemImage: "chart.bar.fill")
+                                .font(.body.weight(.semibold))
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.secondary)
+                        }
+                    }
+
                     LabeledRow(label: "Toplam Şarkı", value: "\(library.songs.count)")
                     LabeledRow(label: "Toplam Dinleme", value: "\(library.totalPlayCount)")
                     if let top = library.topArtistName {
@@ -295,6 +309,12 @@ struct SettingsView: View {
                 SoundEffectsSheet()
                     .environmentObject(player)
                     .environmentObject(ui)
+                    .themed()
+            }
+            .sheet(isPresented: $showRecap) {
+                RecapView()
+                    .environmentObject(library)
+                    .environmentObject(player)
                     .themed()
             }
             .confirmationDialog("Dinleme sayıları ve son çalınanlar sıfırlansın mı?",
