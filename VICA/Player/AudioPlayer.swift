@@ -1290,6 +1290,16 @@ final class AudioPlayer: ObservableObject {
             self?.seek(to: e.positionTime)
             return .success
         }
+        center.changeShuffleModeCommand.isEnabled = true
+        center.changeShuffleModeCommand.addTarget { [weak self] _ in
+            self?.toggleShuffle()
+            return .success
+        }
+        center.changeRepeatModeCommand.isEnabled = true
+        center.changeRepeatModeCommand.addTarget { [weak self] _ in
+            self?.cycleRepeat()
+            return .success
+        }
     }
 
     /// Background-safe Lock Screen wake & play so iOS never suspends mid-start.
@@ -3153,5 +3163,12 @@ final class AudioPlayer: ObservableObject {
             }
         }
         center.nowPlayingInfo = info
+        let cmd = MPRemoteCommandCenter.shared()
+        cmd.changeShuffleModeCommand.currentShuffleType = shuffleEnabled ? .items : .off
+        switch repeatMode {
+        case .off: cmd.changeRepeatModeCommand.currentRepeatType = .off
+        case .all: cmd.changeRepeatModeCommand.currentRepeatType = .all
+        case .one: cmd.changeRepeatModeCommand.currentRepeatType = .one
+        }
     }
 }

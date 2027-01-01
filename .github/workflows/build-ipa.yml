@@ -41,16 +41,46 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: VICA.ipa paketle
+      - name: Standart VICA.ipa paketle (AltStore / Sideloadly)
         run: |
+          rm -rf Payload VICA.ipa
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/VICA.app Payload/
           zip -qr VICA.ipa Payload
           ls -lh VICA.ipa
 
-      - name: VICA.ipa dosyasını yükle
+      - name: CarPlay Entitlements ile TrollStore IPA imzala ve paketle
+        run: |
+          rm -rf TrollStoreStage VICA-CarPlay-TrollStore.ipa
+          mkdir -p TrollStoreStage/Payload
+          cp -R build/Build/Products/Release-iphoneos/VICA.app TrollStoreStage/Payload/
+
+          if [ -d "TrollStoreStage/Payload/VICA.app/Frameworks" ]; then
+            find "TrollStoreStage/Payload/VICA.app/Frameworks" \( -name "*.framework" -o -name "*.dylib" \) -print0 | while IFS= read -r -d '' fw; do
+              codesign --force --sign - "$fw"
+            done
+          fi
+
+          codesign --force --sign - \
+            --entitlements VICA/VICA-CarPlay.entitlements \
+            TrollStoreStage/Payload/VICA.app
+
+          echo "Doğrulanan TrollStore CarPlay Entitlements:"
+          codesign -d --entitlements :- TrollStoreStage/Payload/VICA.app
+
+          (cd TrollStoreStage && zip -qr ../VICA-CarPlay-TrollStore.ipa Payload)
+          ls -lh VICA-CarPlay-TrollStore.ipa
+
+      - name: Standart VICA.ipa dosyasını yükle
         uses: actions/upload-artifact@v4
         with:
           name: VICA-unsigned-ipa
           path: VICA.ipa
+          retention-days: 30
+
+      - name: VICA-CarPlay-TrollStore.ipa dosyasını yükle
+        uses: actions/upload-artifact@v4
+        with:
+          name: VICA-CarPlay-TrollStore-ipa
+          path: VICA-CarPlay-TrollStore.ipa
           retention-days: 30
